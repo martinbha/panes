@@ -14,8 +14,7 @@ use panes_core::{Command, CommandCategory, Point, Rect, WindowId};
 use panes_platform::{
     CommandInvocation, CommandSource, HotkeyBinding, LaunchAtLoginStatus, MenuEntry,
     NativePlatform, PendingHotkeys, PlatformError, PlatformResult, ScreenId, ScreenInfo,
-    WindowInfo, align_constrained_rect, reconcile_launch_at_login,
-    toggle_launch_at_login as toggle_launch_at_login_registration,
+    WindowInfo, align_constrained_rect, startup_login_status, toggle_login_status,
 };
 use tao::{
     event::{Event, StartCause},
@@ -314,7 +313,7 @@ impl WindowsPlatform {
 pub fn run_keyboard_menu_app_with_handler<F, G>(
     menu_entries: Vec<MenuEntry>,
     hotkey_bindings: Vec<HotkeyBinding>,
-    launch_at_login: bool,
+    launch_at_login: Option<bool>,
     mut handle_command: F,
     mut persist_launch_at_login: G,
 ) -> !
@@ -349,7 +348,7 @@ where
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let launch_status = reconciled_launch_at_login_status(&platform, launch_at_login);
+                let launch_status = startup_login_status(&platform, launch_at_login);
                 if let Err(error) = platform
                     .show_tray_menu_with_launch_status(&menu_entries, launch_status)
                     .and_then(|()| platform.register_hotkeys(&hotkey_bindings))
@@ -365,7 +364,10 @@ where
                 }
 
                 if event.id() == LAUNCH_AT_LOGIN_MENU_ID {
-                    toggle_launch_at_login(&platform, &mut persist_launch_at_login);
+                    platform.set_launch_at_login_status(toggle_login_status(
+                        &platform,
+                        &mut persist_launch_at_login,
+                    ));
                     return;
                 }
 
@@ -481,38 +483,6 @@ fn launch_at_login_menu_item_state(status: LaunchAtLoginStatus) -> (&'static str
             ("Launch at Login (Approval Required)", true, true)
         }
         LaunchAtLoginStatus::Unavailable => ("Launch at Login (Unavailable)", false, false),
-    }
-}
-
-fn reconciled_launch_at_login_status(
-    platform: &WindowsPlatform,
-    desired: bool,
-) -> LaunchAtLoginStatus {
-    match reconcile_launch_at_login(platform, desired) {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!("panes could not reconcile Windows launch at login: {error:?}");
-            platform
-                .launch_at_login_status()
-                .unwrap_or(LaunchAtLoginStatus::Unavailable)
-        }
-    }
-}
-
-fn toggle_launch_at_login(
-    platform: &WindowsPlatform,
-    persist: &mut impl FnMut(bool) -> Result<(), String>,
-) {
-    match toggle_launch_at_login_registration(platform, persist) {
-        Ok(status) => platform.set_launch_at_login_status(status),
-        Err(error) => {
-            eprintln!("panes could not toggle Windows launch at login: {error}");
-            platform.set_launch_at_login_status(
-                platform
-                    .launch_at_login_status()
-                    .unwrap_or(LaunchAtLoginStatus::Unavailable),
-            );
-        }
     }
 }
 

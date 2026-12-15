@@ -154,6 +154,12 @@ pub struct ConfigLoad {
     pub path: Option<PathBuf>,
 }
 
+impl ConfigLoad {
+    pub fn login_preference(&self) -> Option<bool> {
+        (self.error.is_none() && self.path.is_some()).then_some(self.config.launch_at_login)
+    }
+}
+
 /// Platform config file location, e.g. `~/Library/Application
 /// Support/panes/config.toml` on macOS or `%APPDATA%\panes\config.toml` on
 /// Windows.

@@ -35,16 +35,17 @@ fn main() -> ExitCode {
         AppMode::Resident => {
             let loaded = panes_runtime::config::load();
             report_config_problems(&loaded);
-            let config_path = loaded.path.clone();
+            let login = loaded.login_preference();
+            let config_path = loaded.path;
 
             let mut executor = panes_runtime::CommandExecutor::new(
                 panes_macos::MacOsPlatform::new(),
-                loaded.config.layout.clone(),
+                loaded.config.layout,
             );
             panes_macos::run_keyboard_menu_app_with_handler(
                 loaded.config.menu_entries,
                 loaded.config.hotkey_bindings,
-                loaded.config.launch_at_login,
+                login,
                 move |invocation, repeats| {
                     if let Err(error) = executor.execute_repeated(invocation, repeats) {
                         report_command_failure(invocation, &error);
@@ -82,16 +83,17 @@ fn main() -> ExitCode {
         AppMode::Resident => {
             let loaded = panes_runtime::config::load();
             report_config_problems(&loaded);
-            let config_path = loaded.path.clone();
+            let login = loaded.login_preference();
+            let config_path = loaded.path;
 
             let mut executor = panes_runtime::CommandExecutor::new(
                 panes_windows::WindowsPlatform::new(),
-                loaded.config.layout.clone(),
+                loaded.config.layout,
             );
             panes_windows::run_keyboard_menu_app_with_handler(
                 loaded.config.menu_entries,
                 loaded.config.hotkey_bindings,
-                loaded.config.launch_at_login,
+                login,
                 move |invocation, repeats| {
                     if let Err(error) = executor.execute_repeated(invocation, repeats) {
                         report_command_failure(invocation, &error);

@@ -242,6 +242,36 @@ pub fn reconcile_launch_at_login<P: NativePlatform>(
     }
 }
 
+/// A failed configuration load has no desired state. Only observe the OS in that case.
+pub fn startup_login_status<P: NativePlatform>(
+    platform: &P,
+    desired: Option<bool>,
+) -> LaunchAtLoginStatus {
+    let Some(enabled) = desired else {
+        return platform
+            .launch_at_login_status()
+            .unwrap_or(LaunchAtLoginStatus::Unavailable);
+    };
+    reconcile_launch_at_login(platform, enabled).unwrap_or_else(|error| {
+        eprintln!("panes could not reconcile launch at login: {error:?}");
+        platform
+            .launch_at_login_status()
+            .unwrap_or(LaunchAtLoginStatus::Unavailable)
+    })
+}
+
+pub fn toggle_login_status<P: NativePlatform>(
+    platform: &P,
+    persist: &mut impl FnMut(bool) -> Result<(), String>,
+) -> LaunchAtLoginStatus {
+    toggle_launch_at_login(platform, persist).unwrap_or_else(|error| {
+        eprintln!("panes could not toggle launch at login: {error}");
+        platform
+            .launch_at_login_status()
+            .unwrap_or(LaunchAtLoginStatus::Unavailable)
+    })
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum LaunchAtLoginUpdateError {
     Platform(PlatformError),
@@ -595,6 +625,16 @@ mod tests {
         assert!(LaunchAtLoginStatus::Stale.has_registration());
         assert!(!LaunchAtLoginStatus::Stale.is_configured());
         assert!(!LaunchAtLoginStatus::Unavailable.is_available());
+    }
+
+    #[test]
+    fn absent_preference_leaves_registration_untouched() {
+        let platform = LoginPlatform::new(LaunchAtLoginStatus::Enabled);
+        assert_eq!(
+            startup_login_status(&platform, None),
+            LaunchAtLoginStatus::Enabled
+        );
+        assert!(platform.updates.borrow().is_empty());
     }
 
     #[test]
