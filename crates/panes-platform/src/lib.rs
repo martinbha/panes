@@ -7,6 +7,9 @@
 //! work areas, and window rectangles from native coordinates on reads and
 //! convert requested window rectangles back to native coordinates on writes.
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod desktop;
+
 use std::collections::{HashMap, VecDeque};
 
 use panes_core::{Command, Point, Rect, WindowId};

@@ -1305,7 +1305,6 @@ dependencies = [
  "core-foundation",
  "core-graphics 0.24.0",
  "dispatch2",
- "global-hotkey",
  "libc",
  "objc2",
  "objc2-app-kit",
@@ -1343,7 +1342,6 @@ dependencies = [
 name = "panes-windows"
 version = "0.1.0"
 dependencies = [
- "global-hotkey",
  "panes-core",
  "panes-platform",
  "tao",
