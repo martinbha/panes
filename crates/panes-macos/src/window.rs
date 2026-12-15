@@ -1,6 +1,6 @@
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     ffi::c_void,
     mem::{MaybeUninit, size_of},
     thread,
@@ -22,7 +22,7 @@ use core_foundation::{
 };
 use core_graphics::geometry::{CGPoint, CGSize};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use panes_core::{MAX_TRACKED_WINDOWS, Rect, WindowId};
+use panes_core::{RecentWindows, Rect, WindowId};
 use panes_platform::{PlatformError, PlatformResult, ScreenId, WindowInfo, align_constrained_rect};
 
 use crate::{accessibility_authorization, coordinates::CoordinateSpace};
@@ -38,7 +38,7 @@ pub(crate) struct WindowCache {
 #[derive(Default)]
 struct WindowCacheState {
     windows: HashMap<WindowId, AXUIElement>,
-    recent_windows: VecDeque<WindowId>,
+    recent_windows: RecentWindows,
 }
 
 impl WindowCache {
@@ -60,7 +60,7 @@ impl WindowCache {
     pub(crate) fn forget(&self, id: WindowId) {
         let mut state = self.state.borrow_mut();
         state.windows.remove(&id);
-        remove_recent_window(&mut state.recent_windows, id);
+        state.recent_windows.remove(id);
     }
 
     /// AXUIElements that refer to the same window compare CFEqual, so a hit
@@ -80,19 +80,8 @@ impl WindowCache {
 }
 
 fn touch_cached_window(state: &mut WindowCacheState, id: WindowId) {
-    remove_recent_window(&mut state.recent_windows, id);
-    state.recent_windows.push_back(id);
-
-    while state.recent_windows.len() > MAX_TRACKED_WINDOWS {
-        if let Some(evicted) = state.recent_windows.pop_front() {
-            state.windows.remove(&evicted);
-        }
-    }
-}
-
-fn remove_recent_window(recent_windows: &mut VecDeque<WindowId>, id: WindowId) {
-    if let Some(index) = recent_windows.iter().position(|candidate| *candidate == id) {
-        recent_windows.remove(index);
+    if let Some(evicted) = state.recent_windows.touch(id) {
+        state.windows.remove(&evicted);
     }
 }
 

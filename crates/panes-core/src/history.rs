@@ -22,7 +22,7 @@ pub struct RecordedCommand {
 pub struct WindowHistory {
     restore_rects: HashMap<WindowId, Rect>,
     last_commands: HashMap<WindowId, RecordedCommand>,
-    recent_windows: VecDeque<WindowId>,
+    recent_windows: RecentWindows,
 }
 
 impl WindowHistory {
@@ -83,29 +83,24 @@ impl WindowHistory {
     pub fn clear_window(&mut self, window_id: WindowId) {
         self.restore_rects.remove(&window_id);
         self.last_commands.remove(&window_id);
-        self.remove_recent(window_id);
+        self.recent_windows.remove(window_id);
     }
 
     pub fn clear(&mut self) {
         self.restore_rects.clear();
         self.last_commands.clear();
-        self.recent_windows.clear();
+        self.recent_windows.0.clear();
     }
 
     #[must_use]
     pub fn tracked_window_count(&self) -> usize {
-        self.recent_windows.len()
+        self.recent_windows.0.len()
     }
 
     fn touch(&mut self, window_id: WindowId) {
-        self.remove_recent(window_id);
-        self.recent_windows.push_back(window_id);
-
-        while self.recent_windows.len() > MAX_TRACKED_WINDOWS {
-            if let Some(evicted) = self.recent_windows.pop_front() {
-                self.restore_rects.remove(&evicted);
-                self.last_commands.remove(&evicted);
-            }
+        if let Some(evicted) = self.recent_windows.touch(window_id) {
+            self.restore_rects.remove(&evicted);
+            self.last_commands.remove(&evicted);
         }
     }
 
@@ -113,17 +108,33 @@ impl WindowHistory {
         if !self.restore_rects.contains_key(&window_id)
             && !self.last_commands.contains_key(&window_id)
         {
-            self.remove_recent(window_id);
+            self.recent_windows.remove(window_id);
+        }
+    }
+}
+
+/// Bounded recency order shared by the independently owned window caches.
+#[derive(Debug, Default)]
+pub struct RecentWindows(VecDeque<WindowId>);
+
+impl RecentWindows {
+    #[must_use]
+    pub fn touch(&mut self, id: WindowId) -> Option<WindowId> {
+        if self.0.back() == Some(&id) {
+            return None;
+        }
+        self.remove(id);
+        self.0.push_back(id);
+        if self.0.len() > MAX_TRACKED_WINDOWS {
+            self.0.pop_front()
+        } else {
+            None
         }
     }
 
-    fn remove_recent(&mut self, window_id: WindowId) {
-        if let Some(index) = self
-            .recent_windows
-            .iter()
-            .position(|candidate| *candidate == window_id)
-        {
-            self.recent_windows.remove(index);
+    pub fn remove(&mut self, id: WindowId) {
+        if let Some(index) = self.0.iter().rposition(|candidate| *candidate == id) {
+            self.0.remove(index);
         }
     }
 }
@@ -131,6 +142,20 @@ impl WindowHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_touches_keep_a_single_recent_entry() {
+        let mut recent = RecentWindows::default();
+        for i in 0..MAX_TRACKED_WINDOWS as u64 {
+            assert_eq!(recent.touch(WindowId(i)), None);
+        }
+        for _ in 0..2 {
+            assert_eq!(recent.touch(WindowId(0)), None);
+        }
+        assert_eq!(recent.touch(WindowId(999)), Some(WindowId(1)));
+        recent.remove(WindowId(0));
+        assert!(!recent.0.contains(&WindowId(0)));
+    }
 
     #[test]
     fn records_requested_and_applied_rects_separately() {

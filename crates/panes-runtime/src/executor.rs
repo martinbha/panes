@@ -1,8 +1,9 @@
-use std::collections::{HashMap, VecDeque};
+#[cfg(test)]
+use panes_core::MAX_TRACKED_WINDOWS;
+use std::collections::HashMap;
 
 use panes_core::{
-    Command, LayoutConfig, LayoutRequest, MAX_TRACKED_WINDOWS, Rect, WindowHistory, WindowId,
-    calculate,
+    Command, LayoutConfig, LayoutRequest, RecentWindows, Rect, WindowHistory, WindowId, calculate,
 };
 use panes_platform::{
     CommandInvocation, NativePlatform, PlatformError, ScreenId, ScreenInfo, WindowInfo,
@@ -16,7 +17,7 @@ pub struct CommandExecutor<P> {
     config: LayoutConfig,
     history: WindowHistory,
     window_identities: HashMap<WindowId, WindowIdentity>,
-    recent_windows: VecDeque<WindowId>,
+    recent_windows: RecentWindows,
     screen_configuration: Option<Vec<ScreenGeometry>>,
 }
 
@@ -28,7 +29,7 @@ impl<P> CommandExecutor<P> {
             config,
             history: WindowHistory::default(),
             window_identities: HashMap::new(),
-            recent_windows: VecDeque::new(),
+            recent_windows: RecentWindows::default(),
             screen_configuration: None,
         }
     }
@@ -236,51 +237,38 @@ impl<P: NativePlatform> CommandExecutor<P> {
         let identity = WindowIdentity::from(window);
         if self
             .window_identities
-            .insert(window.id, identity.clone())
-            .is_some_and(|previous| previous != identity)
+            .get(&window.id)
+            .is_some_and(|previous| *previous != identity)
         {
             self.history.clear_window(window.id);
         }
+        self.window_identities.insert(window.id, identity);
         self.touch_window(window.id);
 
         let configuration = screen_configuration(screens);
         if self
             .screen_configuration
-            .replace(configuration.clone())
-            .is_some_and(|previous| !screen_configurations_match(&previous, &configuration))
+            .as_ref()
+            .is_some_and(|previous| !screen_configurations_match(previous, &configuration))
         {
             self.history.clear();
         }
+        self.screen_configuration = Some(configuration);
     }
 
     fn touch_window(&mut self, window_id: WindowId) {
-        self.remove_recent_window(window_id);
-        self.recent_windows.push_back(window_id);
-
-        while self.recent_windows.len() > MAX_TRACKED_WINDOWS {
-            if let Some(evicted) = self.recent_windows.pop_front() {
-                self.window_identities.remove(&evicted);
-                self.history.clear_window(evicted);
-                self.platform.forget_window(evicted);
-            }
+        if let Some(evicted) = self.recent_windows.touch(window_id) {
+            self.window_identities.remove(&evicted);
+            self.history.clear_window(evicted);
+            self.platform.forget_window(evicted);
         }
     }
 
     fn forget_window(&mut self, window_id: WindowId) {
         self.history.clear_window(window_id);
         self.window_identities.remove(&window_id);
-        self.remove_recent_window(window_id);
+        self.recent_windows.remove(window_id);
         self.platform.forget_window(window_id);
-    }
-
-    fn remove_recent_window(&mut self, window_id: WindowId) {
-        if let Some(index) = self
-            .recent_windows
-            .iter()
-            .position(|candidate| *candidate == window_id)
-        {
-            self.recent_windows.remove(index);
-        }
     }
 }
 
@@ -1310,7 +1298,6 @@ mod tests {
                 .applied_rect;
         }
 
-        assert_eq!(executor.recent_windows.len(), MAX_TRACKED_WINDOWS);
         assert_eq!(executor.window_identities.len(), MAX_TRACKED_WINDOWS);
         assert_eq!(
             executor.history().tracked_window_count(),
@@ -1335,7 +1322,7 @@ mod tests {
         assert_eq!(restored.applied_rect, original);
         assert_eq!(executor.history().restore_rect(most_recent), None);
         assert!(!executor.window_identities.contains_key(&most_recent));
-        assert!(!executor.recent_windows.contains(&most_recent));
+
         assert_eq!(
             executor.platform().forgotten_windows.borrow().last(),
             Some(&most_recent)
