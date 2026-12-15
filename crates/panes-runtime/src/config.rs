@@ -181,6 +181,10 @@ pub fn load() -> ConfigLoad {
         };
     };
 
+    load_at(path)
+}
+
+fn load_at(path: PathBuf) -> ConfigLoad {
     match load_from_path(&path) {
         Ok((config, issues)) => ConfigLoad {
             config,
@@ -232,6 +236,12 @@ pub fn save_launch_at_login(path: &Path, enabled: bool) -> Result<(), ConfigErro
             });
         }
     };
+    // A syntactically valid but unsupported file would fail on the next launch.
+    // Return an error so the caller can roll back the native registration.
+    toml::from_str::<ConfigFile>(&source).map_err(|error| ConfigError::Parse {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
     let mut document =
         source
             .parse::<toml_edit::DocumentMut>()
@@ -969,6 +979,22 @@ mod tests {
         assert_eq!(issues, Vec::new());
 
         std::fs::remove_dir_all(&directory).expect("clean up temp dir");
+    }
+
+    #[test]
+    fn failed_config_load_never_becomes_a_login_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for text in ["[", "[layout]\nunknown = 1"] {
+            std::fs::write(&path, text).unwrap();
+            let loaded = load_at(path.clone());
+            assert!(loaded.error.is_some());
+            assert_eq!(loaded.login_preference(), None);
+            assert!(save_launch_at_login(&path, true).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::write(&path, "[general]\nlaunch-at-login = false").unwrap();
+        assert_eq!(load_at(path).login_preference(), Some(false));
     }
 
     #[test]
