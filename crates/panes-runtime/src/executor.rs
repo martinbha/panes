@@ -116,17 +116,17 @@ impl<P: NativePlatform> CommandExecutor<P> {
 
         let mut screen = self.current_screen(&window, &screens)?;
         let mut resulting_command = invocation.command;
+        let matching_record = self
+            .history
+            .last_command(window.id)
+            .filter(|record| rects_match(record.rect, window.rect));
         let requested_rect = if invocation.command == Command::Restore {
             let restore_rect = self.history.restore_rect(window.id).ok_or(
                 CommandExecutionError::NoRestoreRect {
                     window_id: window.id,
                 },
             )?;
-            if !self
-                .history
-                .last_command(window.id)
-                .is_some_and(|record| rects_match(record.rect, window.rect))
-            {
+            if matching_record.is_none() {
                 self.history.clear_window(window.id);
                 return Err(CommandExecutionError::StaleWindowHistory {
                     window_id: window.id,
@@ -138,10 +138,6 @@ impl<P: NativePlatform> CommandExecutor<P> {
             }
             fit_rect_to_work_area(restore_rect, screen.work_area)
         } else {
-            let matching_record = self
-                .history
-                .last_command(window.id)
-                .filter(|record| rects_match(record.rect, window.rect));
             let mut rect = matching_record
                 .filter(|record| record.command == invocation.command)
                 .map_or(window.rect, |record| record.requested_rect);
@@ -192,7 +188,9 @@ impl<P: NativePlatform> CommandExecutor<P> {
 
         if invocation.command == Command::Restore {
             self.forget_window(window.id);
-        } else if self.history.restore_rect(window.id).is_none() {
+        } else if matching_record.is_none() || self.history.restore_rect(window.id).is_none() {
+            // A manual move starts a new sequence only after the new frame succeeds.
+            self.history.clear_window(window.id);
             self.history.set_restore_rect(window.id, window.rect);
         }
 
