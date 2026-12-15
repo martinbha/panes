@@ -250,10 +250,32 @@ pub fn save_launch_at_login(path: &Path, enabled: bool) -> Result<(), ConfigErro
             message: error.to_string(),
         })?;
     }
-    std::fs::write(path, document.to_string()).map_err(|error| ConfigError::Write {
+    atomic_write(path, document.to_string().as_bytes()).map_err(|error| ConfigError::Write {
         path: path.to_path_buf(),
         message: error.to_string(),
     })
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // Update a linked config at its destination, preserving the link itself.
+    let target = if path.is_symlink() {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
+    };
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(metadata) = target.metadata() {
+        if metadata.permissions().readonly() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        file.as_file().set_permissions(metadata.permissions())?;
+    }
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(target).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Parse and resolve config file contents. Returns the resolved config plus
@@ -856,6 +878,25 @@ mod tests {
         assert_eq!(issues, Vec::new());
 
         std::fs::remove_dir_all(&directory).expect("clean up temp dir");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn saving_linked_config_preserves_link_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings");
+        let link = dir.path().join("config.toml");
+        std::fs::write(&target, "# keep me").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &link).unwrap();
+        save_launch_at_login(&link, true).unwrap();
+        assert!(link.is_symlink());
+        assert!(load_from_path(&target).unwrap().0.launch_at_login);
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o640
+        );
     }
 
     #[test]

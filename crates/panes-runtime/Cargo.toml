@@ -13,6 +13,7 @@ global-hotkey = { version = "0.8.0", default-features = false }
 panes-core = { path = "../panes-core" }
 panes-platform = { path = "../panes-platform" }
 serde = { version = "1.0.228", features = ["derive"] }
+tempfile = "3.27.0"
 toml = "1.1.2"
 toml_edit = "0.25.12"
 
