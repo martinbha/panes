@@ -108,7 +108,7 @@ impl<P: NativePlatform> CommandExecutor<P> {
 
         let window = self
             .platform
-            .front_window()
+            .command_window()
             .map_err(CommandExecutionError::Platform)?
             .ok_or(CommandExecutionError::NoFocusedWindow)?;
         validate_window(&window)?;
@@ -177,7 +177,7 @@ impl<P: NativePlatform> CommandExecutor<P> {
             fit_rect_to_work_area(rect, screen.work_area)
         };
 
-        let applied_rect = match self.platform.set_window_rect(window.id, requested_rect) {
+        let applied_rect = match self.platform.apply_command_rect(&window, requested_rect) {
             Ok(rect) => rect,
             Err(error) => {
                 if matches!(error, PlatformError::NotFound(_)) {

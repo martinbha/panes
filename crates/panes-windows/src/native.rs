@@ -143,13 +143,11 @@ impl NativePlatform for WindowsPlatform {
     }
 
     fn front_window(&self) -> PlatformResult<Option<WindowInfo>> {
-        // SAFETY: this reads the system foreground window without dereferencing application memory.
-        let window = unsafe { GetForegroundWindow() };
-        if window.0.is_null() || is_shell_or_tool_window(window) {
-            return Ok(None);
-        }
+        self.read_foreground(true)
+    }
 
-        window_info(window, self.coordinate_space()?).map(Some)
+    fn command_window(&self) -> PlatformResult<Option<WindowInfo>> {
+        self.read_foreground(false)
     }
 
     fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> PlatformResult<Rect> {
@@ -294,6 +292,16 @@ impl WindowsPlatform {
             launch_at_login_item,
         });
         Ok(())
+    }
+
+    fn read_foreground(&self, include_title: bool) -> PlatformResult<Option<WindowInfo>> {
+        // SAFETY: this reads the system foreground window without dereferencing application memory.
+        let window = unsafe { GetForegroundWindow() };
+        if window.0.is_null() || is_shell_or_tool_window(window) {
+            return Ok(None);
+        }
+
+        window_info(window, self.coordinate_space()?, include_title).map(Some)
     }
 
     fn coordinate_space(&self) -> PlatformResult<CoordinateSpace> {
@@ -737,7 +745,11 @@ fn native_screen_info(monitor: HMONITOR) -> PlatformResult<NativeScreenInfo> {
     })
 }
 
-fn window_info(window: HWND, space: CoordinateSpace) -> PlatformResult<WindowInfo> {
+fn window_info(
+    window: HWND,
+    space: CoordinateSpace,
+    include_title: bool,
+) -> PlatformResult<WindowInfo> {
     let style = window_style(window);
     let mut process_id = 0;
     // SAFETY: `window` is returned by GetForegroundWindow and `process_id` is writable storage.
@@ -747,7 +759,11 @@ fn window_info(window: HWND, space: CoordinateSpace) -> PlatformResult<WindowInf
         id: WindowId(window.0 as usize as u64),
         app_id: format!("pid:{process_id}"),
         app_generation: process_generation(process_id),
-        title: window_title(window),
+        title: if include_title {
+            window_title(window)
+        } else {
+            String::new()
+        },
         rect: window_rect(window, space)?,
         is_resizable: style & WS_THICKFRAME == WS_THICKFRAME,
         // The runtime turns these states into clear unsupported-window errors rather than trying

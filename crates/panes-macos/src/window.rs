@@ -87,6 +87,7 @@ fn touch_cached_window(state: &mut WindowCacheState, id: WindowId) {
 pub(crate) fn front_window_in(
     cache: &WindowCache,
     space: CoordinateSpace,
+    include_title: bool,
 ) -> PlatformResult<Option<WindowInfo>> {
     ensure_accessibility_permission()?;
 
@@ -107,7 +108,7 @@ pub(crate) fn front_window_in(
         return Ok(None);
     }
 
-    let info = window_info(&window, space, cache.id_for(&window))?;
+    let info = window_info(&window, space, cache.id_for(&window), include_title)?;
     cache.remember(info.id, window);
 
     Ok(Some(info))
@@ -122,6 +123,7 @@ pub(crate) fn set_window_rect_in(
     rect: Rect,
     space: CoordinateSpace,
     screens: &[panes_platform::ScreenInfo],
+    observed: Option<&WindowInfo>,
 ) -> PlatformResult<Rect> {
     ensure_accessibility_permission()?;
     let window = cache.get(window_id).ok_or(PlatformError::NotFound(
@@ -129,7 +131,10 @@ pub(crate) fn set_window_rect_in(
     ))?;
 
     let requested_native_rect = space.panes_rect_to_native(rect);
-    let current_native_rect = native_window_rect(&window)?;
+    let (current_native_rect, can_resize) = match observed {
+        Some(info) => (space.panes_rect_to_native(info.rect), info.is_resizable),
+        None => (native_window_rect(&window)?, is_size_settable(&window)),
+    };
     let destination_work_area = destination_work_area(space, requested_native_rect, screens);
     let moved_across_displays = screen_id_for_native_rect(space, current_native_rect, screens)
         .zip(screen_id_for_native_rect(
@@ -150,6 +155,7 @@ pub(crate) fn set_window_rect_in(
         requested_native_rect,
         destination_work_area,
         moved_across_displays,
+        can_resize,
     );
     if let Some(application) = enhanced_ui_application {
         let _ = set_enhanced_user_interface(&application, true);
@@ -172,8 +178,8 @@ fn apply_window_frame(
     requested: Rect,
     destination_work_area: Rect,
     moved_across_displays: bool,
+    can_resize: bool,
 ) -> PlatformResult<Rect> {
-    let can_resize = is_size_settable(window);
     let target = if can_resize {
         requested
     } else {
@@ -445,10 +451,15 @@ fn window_info(
     window: &AXUIElement,
     space: CoordinateSpace,
     id: WindowId,
+    include_title: bool,
 ) -> PlatformResult<WindowInfo> {
     let pid = element_pid(window)?;
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
-    let title = optional_cf_string(window, &AXAttribute::title())?.unwrap_or_default();
+    let title = if include_title {
+        optional_cf_string(window, &AXAttribute::title())?.unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     Ok(WindowInfo {
         id,

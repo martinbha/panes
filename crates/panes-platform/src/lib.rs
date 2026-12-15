@@ -202,6 +202,16 @@ pub trait NativePlatform {
 
     fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> PlatformResult<Rect>;
 
+    /// Command execution does not require a window title.
+    fn command_window(&self) -> PlatformResult<Option<WindowInfo>> {
+        self.front_window()
+    }
+
+    /// Reuse measurements from the same synchronous command when supported.
+    fn apply_command_rect(&self, window: &WindowInfo, rect: Rect) -> PlatformResult<Rect> {
+        self.set_window_rect(window.id, rect)
+    }
+
     /// Releases any native state retained for a window that no longer needs history.
     fn forget_window(&self, _window_id: WindowId) {}
 

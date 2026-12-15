@@ -4,6 +4,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fmt::Display,
+    rc::Rc,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -50,7 +51,7 @@ pub struct MacOsPlatform {
     tray: Option<TrayState>,
     hotkeys: Option<RegisteredHotkeys>,
     windows: window::WindowCache,
-    desktop: RefCell<Option<screen::DesktopSnapshot>>,
+    desktop: RefCell<Option<Rc<screen::DesktopSnapshot>>>,
 }
 
 impl MacOsPlatform {
@@ -125,7 +126,7 @@ impl NativePlatform for MacOsPlatform {
     }
 
     fn screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
-        let snapshot = screen::desktop_snapshot()?;
+        let snapshot = Rc::new(screen::desktop_snapshot()?);
         let screens = snapshot.screens.clone();
         self.desktop.replace(Some(snapshot));
         Ok(screens)
@@ -133,20 +134,23 @@ impl NativePlatform for MacOsPlatform {
 
     fn front_window(&self) -> PlatformResult<Option<WindowInfo>> {
         let snapshot = self.desktop_snapshot()?;
-        window::front_window_in(&self.windows, snapshot.coordinate_space)
+        window::front_window_in(&self.windows, snapshot.coordinate_space, true)
+    }
+
+    fn command_window(&self) -> PlatformResult<Option<WindowInfo>> {
+        window::front_window_in(
+            &self.windows,
+            self.desktop_snapshot()?.coordinate_space,
+            false,
+        )
+    }
+
+    fn apply_command_rect(&self, window: &WindowInfo, rect: Rect) -> PlatformResult<Rect> {
+        self.apply_frame(window.id, rect, Some(window))
     }
 
     fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> PlatformResult<Rect> {
-        let snapshot = self.desktop_snapshot()?;
-        let result = window::set_window_rect_in(
-            &self.windows,
-            window_id,
-            rect,
-            snapshot.coordinate_space,
-            &snapshot.screens,
-        );
-        self.desktop.take();
-        result
+        self.apply_frame(window_id, rect, None)
     }
 
     fn forget_window(&self, window_id: WindowId) {
@@ -230,12 +234,31 @@ impl MacOsPlatform {
         });
         Ok(())
     }
-    fn desktop_snapshot(&self) -> PlatformResult<screen::DesktopSnapshot> {
+    fn apply_frame(
+        &self,
+        window_id: WindowId,
+        rect: Rect,
+        observed: Option<&WindowInfo>,
+    ) -> PlatformResult<Rect> {
+        let snapshot = self.desktop_snapshot()?;
+        let result = window::set_window_rect_in(
+            &self.windows,
+            window_id,
+            rect,
+            snapshot.coordinate_space,
+            &snapshot.screens,
+            observed,
+        );
+        self.desktop.take();
+        result
+    }
+
+    fn desktop_snapshot(&self) -> PlatformResult<Rc<screen::DesktopSnapshot>> {
         if let Some(snapshot) = self.desktop.borrow().clone() {
             return Ok(snapshot);
         }
 
-        let snapshot = screen::desktop_snapshot()?;
+        let snapshot = Rc::new(screen::desktop_snapshot()?);
         self.desktop.replace(Some(snapshot.clone()));
         Ok(snapshot)
     }
