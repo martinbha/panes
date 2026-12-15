@@ -19,3 +19,7 @@ toml_edit = "0.25.12"
 
 [lints]
 workspace = true
+
+[[bench]]
+name = "commands"
+harness = false
