@@ -37,6 +37,7 @@ pub(crate) struct WindowCache {
 
 #[derive(Default)]
 struct WindowCacheState {
+    next_id: u64,
     windows: HashMap<WindowId, AXUIElement>,
     recent_windows: RecentWindows,
 }
@@ -66,16 +67,14 @@ impl WindowCache {
     /// AXUIElements that refer to the same window compare CFEqual, so a hit
     /// here preserves the window identity across successive accessibility
     /// reads.
-    pub(crate) fn known_id(&self, window: &AXUIElement) -> Option<WindowId> {
+    fn id_for(&self, window: &AXUIElement) -> WindowId {
         let mut state = self.state.borrow_mut();
-        let id = state
-            .windows
-            .iter()
-            .find_map(|(id, cached)| (cached == window).then_some(*id));
-        if let Some(id) = id {
-            touch_cached_window(&mut state, id);
+        if let Some((&id, _)) = state.windows.iter().find(|(_, cached)| *cached == window) {
+            return id;
         }
-        id
+        // An equivalent AX object may replace the original and release its address.
+        state.next_id += 1;
+        WindowId(state.next_id)
     }
 }
 
@@ -108,7 +107,7 @@ pub(crate) fn front_window_in(
         return Ok(None);
     }
 
-    let info = window_info(&window, space, cache.known_id(&window))?;
+    let info = window_info(&window, space, cache.id_for(&window))?;
     cache.remember(info.id, window);
 
     Ok(Some(info))
@@ -445,12 +444,11 @@ fn ensure_accessibility_permission() -> PlatformResult<()> {
 fn window_info(
     window: &AXUIElement,
     space: CoordinateSpace,
-    known_id: Option<WindowId>,
+    id: WindowId,
 ) -> PlatformResult<WindowInfo> {
     let pid = element_pid(window)?;
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
     let title = optional_cf_string(window, &AXAttribute::title())?.unwrap_or_default();
-    let id = known_id.unwrap_or_else(|| window_id(window));
 
     Ok(WindowInfo {
         id,
@@ -518,14 +516,6 @@ fn native_window_rect(window: &AXUIElement) -> PlatformResult<Rect> {
     let size = ax_size(window, kAXSizeAttribute)?;
 
     Ok(Rect::new(position.x, position.y, size.width, size.height))
-}
-
-fn window_id(window: &AXUIElement) -> WindowId {
-    ax_pointer_window_id(window)
-}
-
-fn ax_pointer_window_id(window: &AXUIElement) -> WindowId {
-    WindowId(window.as_concrete_TypeRef() as usize as u64)
 }
 
 fn element_pid(element: &AXUIElement) -> PlatformResult<pid_t> {
@@ -741,6 +731,17 @@ fn ax_error(context: &'static str, error: AXError) -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_ids_survive_equivalent_objects_and_are_never_recycled() {
+        let cache = WindowCache::default();
+        let element = AXUIElement::system_wide();
+        let id = cache.id_for(&element);
+        cache.remember(id, element.clone());
+        assert_eq!(cache.id_for(&element), id);
+        cache.forget(id);
+        assert_ne!(cache.id_for(&element), id);
+    }
 
     #[test]
     fn process_generation_uses_the_current_process_start_time() {
