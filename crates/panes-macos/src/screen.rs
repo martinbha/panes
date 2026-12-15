@@ -27,7 +27,15 @@ pub(crate) fn cursor_position_in(space: CoordinateSpace) -> PlatformResult<Point
 }
 
 pub(crate) fn desktop_snapshot() -> PlatformResult<DesktopSnapshot> {
-    let screens = read_screens()?;
+    // Only NSScreen enumeration requires AppKit's main thread. Never dispatch
+    // synchronously from the main thread (including one-shot invocations).
+    let screens = if MainThreadMarker::new().is_some() {
+        read_screens()?
+    } else {
+        let mut result = Err(PlatformError::NotFound("missing display snapshot"));
+        dispatch2::DispatchQueue::main().exec_sync(|| result = read_screens());
+        result?
+    };
     if screens.is_empty() {
         return Err(PlatformError::NotFound("no macOS screens found"));
     }

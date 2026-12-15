@@ -1283,6 +1283,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 name = "panes-app"
 version = "0.1.0"
 dependencies = [
+ "objc2",
  "panes-core",
  "panes-macos",
  "panes-platform",
@@ -1303,6 +1304,7 @@ dependencies = [
  "accessibility-sys",
  "core-foundation",
  "core-graphics 0.24.0",
+ "dispatch2",
  "global-hotkey",
  "libc",
  "objc2",
