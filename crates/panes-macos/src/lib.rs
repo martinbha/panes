@@ -265,8 +265,22 @@ where
 
     let mut platform = MacOsPlatform::new();
     let mut next_accessibility_check = None;
+    let mut quitting = false;
 
     event_loop.run(move |event, _, control_flow| {
+        if matches!(&event, Event::UserEvent(UserEvent::Menu(event)) if event.id() == QUIT_MENU_ID)
+        {
+            quitting = true;
+        }
+        if quitting {
+            *control_flow = if window::try_stop_writes() {
+                ControlFlow::Exit
+            } else {
+                // Keep pumping AppKit events while a frame write finishes.
+                ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(20))
+            };
+            return;
+        }
         *control_flow = next_accessibility_check.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
 
         match event {
@@ -305,11 +319,6 @@ where
                 }
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
-                if event.id() == QUIT_MENU_ID {
-                    *control_flow = ControlFlow::Exit;
-                    return;
-                }
-
                 if event.id() == ACCESSIBILITY_MENU_ID {
                     let trusted = accessibility_authorization::prompt();
                     platform.set_accessibility_trusted(trusted);

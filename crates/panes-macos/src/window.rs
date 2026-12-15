@@ -3,6 +3,10 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     mem::{MaybeUninit, size_of},
+    sync::{
+        Mutex, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -114,6 +118,28 @@ pub(crate) fn front_window_in(
     Ok(Some(info))
 }
 
+// Never exit halfway through a temporary change to another application's
+// accessibility settings. Only hold this gate across AX calls, never AppKit.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static FRAME_WRITE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn try_stop_writes() -> bool {
+    STOPPING.store(true, Ordering::Release);
+    !matches!(FRAME_WRITE.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+struct RestoreEnhancedUi(Option<AXUIElement>);
+
+impl Drop for RestoreEnhancedUi {
+    fn drop(&mut self) {
+        if let Some(application) = &self.0 {
+            if let Err(error) = set_enhanced_user_interface(application, true) {
+                eprintln!("panes could not restore enhanced UI: {error:?}");
+            }
+        }
+    }
+}
+
 /// Callers reject hidden or minimized windows using the `WindowInfo` returned
 /// by `front_window`. Frame writes are intentionally best-effort: macOS apps
 /// vary in whether they support changing size, position, or both.
@@ -147,8 +173,16 @@ pub(crate) fn set_window_rect_in(
     // Chromium-based apps can enable this application-level accessibility
     // mode, which prevents ordinary window frame updates. Disable it around
     // the write when present and restore the previous state afterwards.
-    let enhanced_ui_application = temporarily_disable_enhanced_user_interface(&window);
-    let result = apply_window_frame(
+    let _write = FRAME_WRITE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if STOPPING.load(Ordering::Acquire) {
+        return Err(PlatformError::Unsupported(
+            "window manager is shutting down",
+        ));
+    }
+    let _restore = RestoreEnhancedUi(temporarily_disable_enhanced_user_interface(&window));
+    apply_window_frame(
         &window,
         space,
         current_native_rect,
@@ -156,12 +190,7 @@ pub(crate) fn set_window_rect_in(
         destination_work_area,
         moved_across_displays,
         can_resize,
-    );
-    if let Some(application) = enhanced_ui_application {
-        let _ = set_enhanced_user_interface(&application, true);
-    }
-
-    result
+    )
 }
 
 /// Sub-pixel differences come from float round-tripping through the panes
@@ -742,6 +771,15 @@ fn ax_error(context: &'static str, error: AXError) -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_defers_exit_during_a_frame_write() {
+        let guard = FRAME_WRITE.lock().unwrap();
+        assert!(!try_stop_writes());
+        drop(guard);
+        assert!(try_stop_writes());
+        STOPPING.store(false, Ordering::Release);
+    }
 
     #[test]
     fn cache_ids_survive_equivalent_objects_and_are_never_recycled() {
