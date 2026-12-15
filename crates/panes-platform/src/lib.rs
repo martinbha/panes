@@ -7,6 +7,9 @@
 //! work areas, and window rectangles from native coordinates on reads and
 //! convert requested window rectangles back to native coordinates on writes.
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod desktop;
+
 use std::collections::{HashMap, VecDeque};
 
 use panes_core::{Command, Point, Rect, WindowId};
@@ -202,6 +205,16 @@ pub trait NativePlatform {
 
     fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> PlatformResult<Rect>;
 
+    /// Command execution does not require a window title.
+    fn command_window(&self) -> PlatformResult<Option<WindowInfo>> {
+        self.front_window()
+    }
+
+    /// Reuse measurements from the same synchronous command when supported.
+    fn apply_command_rect(&self, window: &WindowInfo, rect: Rect) -> PlatformResult<Rect> {
+        self.set_window_rect(window.id, rect)
+    }
+
     /// Releases any native state retained for a window that no longer needs history.
     fn forget_window(&self, _window_id: WindowId) {}
 
@@ -240,6 +253,36 @@ pub fn reconcile_launch_at_login<P: NativePlatform>(
     } else {
         Ok(status)
     }
+}
+
+/// A failed configuration load has no desired state. Only observe the OS in that case.
+pub fn startup_login_status<P: NativePlatform>(
+    platform: &P,
+    desired: Option<bool>,
+) -> LaunchAtLoginStatus {
+    let Some(enabled) = desired else {
+        return platform
+            .launch_at_login_status()
+            .unwrap_or(LaunchAtLoginStatus::Unavailable);
+    };
+    reconcile_launch_at_login(platform, enabled).unwrap_or_else(|error| {
+        eprintln!("panes could not reconcile launch at login: {error:?}");
+        platform
+            .launch_at_login_status()
+            .unwrap_or(LaunchAtLoginStatus::Unavailable)
+    })
+}
+
+pub fn toggle_login_status<P: NativePlatform>(
+    platform: &P,
+    persist: &mut impl FnMut(bool) -> Result<(), String>,
+) -> LaunchAtLoginStatus {
+    toggle_launch_at_login(platform, persist).unwrap_or_else(|error| {
+        eprintln!("panes could not toggle launch at login: {error}");
+        platform
+            .launch_at_login_status()
+            .unwrap_or(LaunchAtLoginStatus::Unavailable)
+    })
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -595,6 +638,16 @@ mod tests {
         assert!(LaunchAtLoginStatus::Stale.has_registration());
         assert!(!LaunchAtLoginStatus::Stale.is_configured());
         assert!(!LaunchAtLoginStatus::Unavailable.is_available());
+    }
+
+    #[test]
+    fn absent_preference_leaves_registration_untouched() {
+        let platform = LoginPlatform::new(LaunchAtLoginStatus::Enabled);
+        assert_eq!(
+            startup_login_status(&platform, None),
+            LaunchAtLoginStatus::Enabled
+        );
+        assert!(platform.updates.borrow().is_empty());
     }
 
     #[test]

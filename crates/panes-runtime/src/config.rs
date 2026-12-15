@@ -154,6 +154,12 @@ pub struct ConfigLoad {
     pub path: Option<PathBuf>,
 }
 
+impl ConfigLoad {
+    pub fn login_preference(&self) -> Option<bool> {
+        (self.error.is_none() && self.path.is_some()).then_some(self.config.launch_at_login)
+    }
+}
+
 /// Platform config file location, e.g. `~/Library/Application
 /// Support/panes/config.toml` on macOS or `%APPDATA%\panes\config.toml` on
 /// Windows.
@@ -175,6 +181,10 @@ pub fn load() -> ConfigLoad {
         };
     };
 
+    load_at(path)
+}
+
+fn load_at(path: PathBuf) -> ConfigLoad {
     match load_from_path(&path) {
         Ok((config, issues)) => ConfigLoad {
             config,
@@ -226,6 +236,12 @@ pub fn save_launch_at_login(path: &Path, enabled: bool) -> Result<(), ConfigErro
             });
         }
     };
+    // A syntactically valid but unsupported file would fail on the next launch.
+    // Return an error so the caller can roll back the native registration.
+    toml::from_str::<ConfigFile>(&source).map_err(|error| ConfigError::Parse {
+        path: path.to_path_buf(),
+        message: error.to_string(),
+    })?;
     let mut document =
         source
             .parse::<toml_edit::DocumentMut>()
@@ -250,10 +266,32 @@ pub fn save_launch_at_login(path: &Path, enabled: bool) -> Result<(), ConfigErro
             message: error.to_string(),
         })?;
     }
-    std::fs::write(path, document.to_string()).map_err(|error| ConfigError::Write {
+    atomic_write(path, document.to_string().as_bytes()).map_err(|error| ConfigError::Write {
         path: path.to_path_buf(),
         message: error.to_string(),
     })
+}
+
+fn atomic_write(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    // Update a linked config at its destination, preserving the link itself.
+    let target = if path.is_symlink() {
+        path.canonicalize()?
+    } else {
+        path.to_owned()
+    };
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent)?;
+    if let Ok(metadata) = target.metadata() {
+        if metadata.permissions().readonly() {
+            return Err(std::io::ErrorKind::PermissionDenied.into());
+        }
+        file.as_file().set_permissions(metadata.permissions())?;
+    }
+    file.write_all(bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(target).map_err(|error| error.error)?;
+    Ok(())
 }
 
 /// Parse and resolve config file contents. Returns the resolved config plus
@@ -859,6 +897,25 @@ mod tests {
     }
 
     #[test]
+    #[cfg(unix)]
+    fn saving_linked_config_preserves_link_and_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("settings");
+        let link = dir.path().join("config.toml");
+        std::fs::write(&target, "# keep me").unwrap();
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o640)).unwrap();
+        symlink(&target, &link).unwrap();
+        save_launch_at_login(&link, true).unwrap();
+        assert!(link.is_symlink());
+        assert!(load_from_path(&target).unwrap().0.launch_at_login);
+        assert_eq!(
+            target.metadata().unwrap().permissions().mode() & 0o777,
+            0o640
+        );
+    }
+
+    #[test]
     fn launch_at_login_persistence_preserves_existing_config() {
         let directory = std::env::temp_dir().join(format!(
             "panes-config-test-save-{}-{:?}",
@@ -922,6 +979,22 @@ mod tests {
         assert_eq!(issues, Vec::new());
 
         std::fs::remove_dir_all(&directory).expect("clean up temp dir");
+    }
+
+    #[test]
+    fn failed_config_load_never_becomes_a_login_preference() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        for text in ["[", "[layout]\nunknown = 1"] {
+            std::fs::write(&path, text).unwrap();
+            let loaded = load_at(path.clone());
+            assert!(loaded.error.is_some());
+            assert_eq!(loaded.login_preference(), None);
+            assert!(save_launch_at_login(&path, true).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        }
+        std::fs::write(&path, "[general]\nlaunch-at-login = false").unwrap();
+        assert_eq!(load_at(path).login_preference(), Some(false));
     }
 
     #[test]

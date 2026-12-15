@@ -3,6 +3,9 @@
     windows_subsystem = "windows"
 )]
 
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+mod worker;
+
 use std::process::ExitCode;
 
 use panes_core::Command;
@@ -35,21 +38,15 @@ fn main() -> ExitCode {
         AppMode::Resident => {
             let loaded = panes_runtime::config::load();
             report_config_problems(&loaded);
-            let config_path = loaded.path.clone();
+            let login = loaded.login_preference();
+            let config_path = loaded.path;
 
-            let mut executor = panes_runtime::CommandExecutor::new(
-                panes_macos::MacOsPlatform::new(),
-                loaded.config.layout.clone(),
-            );
+            let dispatch = worker::start(panes_macos::MacOsPlatform::new, loaded.config.layout);
             panes_macos::run_keyboard_menu_app_with_handler(
                 loaded.config.menu_entries,
                 loaded.config.hotkey_bindings,
-                loaded.config.launch_at_login,
-                move |invocation, repeats| {
-                    if let Err(error) = executor.execute_repeated(invocation, repeats) {
-                        report_command_failure(invocation, &error);
-                    }
-                },
+                login,
+                dispatch,
                 move |enabled| persist_launch_at_login(&config_path, enabled),
             );
         }
@@ -82,21 +79,15 @@ fn main() -> ExitCode {
         AppMode::Resident => {
             let loaded = panes_runtime::config::load();
             report_config_problems(&loaded);
-            let config_path = loaded.path.clone();
+            let login = loaded.login_preference();
+            let config_path = loaded.path;
 
-            let mut executor = panes_runtime::CommandExecutor::new(
-                panes_windows::WindowsPlatform::new(),
-                loaded.config.layout.clone(),
-            );
+            let dispatch = worker::start(panes_windows::WindowsPlatform::new, loaded.config.layout);
             panes_windows::run_keyboard_menu_app_with_handler(
                 loaded.config.menu_entries,
                 loaded.config.hotkey_bindings,
-                loaded.config.launch_at_login,
-                move |invocation, repeats| {
-                    if let Err(error) = executor.execute_repeated(invocation, repeats) {
-                        report_command_failure(invocation, &error);
-                    }
-                },
+                login,
+                dispatch,
                 move |enabled| persist_launch_at_login(&config_path, enabled),
             );
         }

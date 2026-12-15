@@ -1,8 +1,12 @@
 use std::{
     cell::RefCell,
-    collections::{HashMap, VecDeque},
+    collections::HashMap,
     ffi::c_void,
     mem::{MaybeUninit, size_of},
+    sync::{
+        Mutex, TryLockError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -22,7 +26,7 @@ use core_foundation::{
 };
 use core_graphics::geometry::{CGPoint, CGSize};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
-use panes_core::{MAX_TRACKED_WINDOWS, Rect, WindowId};
+use panes_core::{RecentWindows, Rect, WindowId};
 use panes_platform::{PlatformError, PlatformResult, ScreenId, WindowInfo, align_constrained_rect};
 
 use crate::{accessibility_authorization, coordinates::CoordinateSpace};
@@ -37,8 +41,9 @@ pub(crate) struct WindowCache {
 
 #[derive(Default)]
 struct WindowCacheState {
+    next_id: u64,
     windows: HashMap<WindowId, AXUIElement>,
-    recent_windows: VecDeque<WindowId>,
+    recent_windows: RecentWindows,
 }
 
 impl WindowCache {
@@ -60,45 +65,33 @@ impl WindowCache {
     pub(crate) fn forget(&self, id: WindowId) {
         let mut state = self.state.borrow_mut();
         state.windows.remove(&id);
-        remove_recent_window(&mut state.recent_windows, id);
+        state.recent_windows.remove(id);
     }
 
     /// AXUIElements that refer to the same window compare CFEqual, so a hit
     /// here preserves the window identity across successive accessibility
     /// reads.
-    pub(crate) fn known_id(&self, window: &AXUIElement) -> Option<WindowId> {
+    fn id_for(&self, window: &AXUIElement) -> WindowId {
         let mut state = self.state.borrow_mut();
-        let id = state
-            .windows
-            .iter()
-            .find_map(|(id, cached)| (cached == window).then_some(*id));
-        if let Some(id) = id {
-            touch_cached_window(&mut state, id);
+        if let Some((&id, _)) = state.windows.iter().find(|(_, cached)| *cached == window) {
+            return id;
         }
-        id
+        // An equivalent AX object may replace the original and release its address.
+        state.next_id += 1;
+        WindowId(state.next_id)
     }
 }
 
 fn touch_cached_window(state: &mut WindowCacheState, id: WindowId) {
-    remove_recent_window(&mut state.recent_windows, id);
-    state.recent_windows.push_back(id);
-
-    while state.recent_windows.len() > MAX_TRACKED_WINDOWS {
-        if let Some(evicted) = state.recent_windows.pop_front() {
-            state.windows.remove(&evicted);
-        }
-    }
-}
-
-fn remove_recent_window(recent_windows: &mut VecDeque<WindowId>, id: WindowId) {
-    if let Some(index) = recent_windows.iter().position(|candidate| *candidate == id) {
-        recent_windows.remove(index);
+    if let Some(evicted) = state.recent_windows.touch(id) {
+        state.windows.remove(&evicted);
     }
 }
 
 pub(crate) fn front_window_in(
     cache: &WindowCache,
     space: CoordinateSpace,
+    include_title: bool,
 ) -> PlatformResult<Option<WindowInfo>> {
     ensure_accessibility_permission()?;
 
@@ -119,10 +112,32 @@ pub(crate) fn front_window_in(
         return Ok(None);
     }
 
-    let info = window_info(&window, space, cache.known_id(&window))?;
+    let info = window_info(&window, space, cache.id_for(&window), include_title)?;
     cache.remember(info.id, window);
 
     Ok(Some(info))
+}
+
+// Never exit halfway through a temporary change to another application's
+// accessibility settings. Only hold this gate across AX calls, never AppKit.
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static FRAME_WRITE: Mutex<()> = Mutex::new(());
+
+pub(crate) fn try_stop_writes() -> bool {
+    STOPPING.store(true, Ordering::Release);
+    !matches!(FRAME_WRITE.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+struct RestoreEnhancedUi(Option<AXUIElement>);
+
+impl Drop for RestoreEnhancedUi {
+    fn drop(&mut self) {
+        if let Some(application) = &self.0 {
+            if let Err(error) = set_enhanced_user_interface(application, true) {
+                eprintln!("panes could not restore enhanced UI: {error:?}");
+            }
+        }
+    }
 }
 
 /// Callers reject hidden or minimized windows using the `WindowInfo` returned
@@ -134,6 +149,7 @@ pub(crate) fn set_window_rect_in(
     rect: Rect,
     space: CoordinateSpace,
     screens: &[panes_platform::ScreenInfo],
+    observed: Option<&WindowInfo>,
 ) -> PlatformResult<Rect> {
     ensure_accessibility_permission()?;
     let window = cache.get(window_id).ok_or(PlatformError::NotFound(
@@ -141,7 +157,10 @@ pub(crate) fn set_window_rect_in(
     ))?;
 
     let requested_native_rect = space.panes_rect_to_native(rect);
-    let current_native_rect = native_window_rect(&window)?;
+    let (current_native_rect, can_resize) = match observed {
+        Some(info) => (space.panes_rect_to_native(info.rect), info.is_resizable),
+        None => (native_window_rect(&window)?, is_size_settable(&window)),
+    };
     let destination_work_area = destination_work_area(space, requested_native_rect, screens);
     let moved_across_displays = screen_id_for_native_rect(space, current_native_rect, screens)
         .zip(screen_id_for_native_rect(
@@ -154,20 +173,24 @@ pub(crate) fn set_window_rect_in(
     // Chromium-based apps can enable this application-level accessibility
     // mode, which prevents ordinary window frame updates. Disable it around
     // the write when present and restore the previous state afterwards.
-    let enhanced_ui_application = temporarily_disable_enhanced_user_interface(&window);
-    let result = apply_window_frame(
+    let _write = FRAME_WRITE
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if STOPPING.load(Ordering::Acquire) {
+        return Err(PlatformError::Unsupported(
+            "window manager is shutting down",
+        ));
+    }
+    let _restore = RestoreEnhancedUi(temporarily_disable_enhanced_user_interface(&window));
+    apply_window_frame(
         &window,
         space,
         current_native_rect,
         requested_native_rect,
         destination_work_area,
         moved_across_displays,
-    );
-    if let Some(application) = enhanced_ui_application {
-        let _ = set_enhanced_user_interface(&application, true);
-    }
-
-    result
+        can_resize,
+    )
 }
 
 /// Sub-pixel differences come from float round-tripping through the panes
@@ -184,8 +207,8 @@ fn apply_window_frame(
     requested: Rect,
     destination_work_area: Rect,
     moved_across_displays: bool,
+    can_resize: bool,
 ) -> PlatformResult<Rect> {
-    let can_resize = is_size_settable(window);
     let target = if can_resize {
         requested
     } else {
@@ -456,12 +479,16 @@ fn ensure_accessibility_permission() -> PlatformResult<()> {
 fn window_info(
     window: &AXUIElement,
     space: CoordinateSpace,
-    known_id: Option<WindowId>,
+    id: WindowId,
+    include_title: bool,
 ) -> PlatformResult<WindowInfo> {
     let pid = element_pid(window)?;
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
-    let title = optional_cf_string(window, &AXAttribute::title())?.unwrap_or_default();
-    let id = known_id.unwrap_or_else(|| window_id(window));
+    let title = if include_title {
+        optional_cf_string(window, &AXAttribute::title())?.unwrap_or_default()
+    } else {
+        String::new()
+    };
 
     Ok(WindowInfo {
         id,
@@ -529,14 +556,6 @@ fn native_window_rect(window: &AXUIElement) -> PlatformResult<Rect> {
     let size = ax_size(window, kAXSizeAttribute)?;
 
     Ok(Rect::new(position.x, position.y, size.width, size.height))
-}
-
-fn window_id(window: &AXUIElement) -> WindowId {
-    ax_pointer_window_id(window)
-}
-
-fn ax_pointer_window_id(window: &AXUIElement) -> WindowId {
-    WindowId(window.as_concrete_TypeRef() as usize as u64)
 }
 
 fn element_pid(element: &AXUIElement) -> PlatformResult<pid_t> {
@@ -752,6 +771,26 @@ fn ax_error(context: &'static str, error: AXError) -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shutdown_defers_exit_during_a_frame_write() {
+        let guard = FRAME_WRITE.lock().unwrap();
+        assert!(!try_stop_writes());
+        drop(guard);
+        assert!(try_stop_writes());
+        STOPPING.store(false, Ordering::Release);
+    }
+
+    #[test]
+    fn cache_ids_survive_equivalent_objects_and_are_never_recycled() {
+        let cache = WindowCache::default();
+        let element = AXUIElement::system_wide();
+        let id = cache.id_for(&element);
+        cache.remember(id, element.clone());
+        assert_eq!(cache.id_for(&element), id);
+        cache.forget(id);
+        assert_ne!(cache.id_for(&element), id);
+    }
 
     #[test]
     fn process_generation_uses_the_current_process_start_time() {

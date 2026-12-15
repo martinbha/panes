@@ -89,6 +89,23 @@ fn window(rect: Rect) -> WindowInfo {
     }
 }
 
+#[test]
+fn manual_move_starts_a_new_restore_sequence() {
+    let mut executor = CommandExecutor::with_default_config(FakePlatform::new());
+    executor.execute(keyboard(Command::LeftHalf)).unwrap();
+    let manual = Rect::new(250., 100., 300., 200.);
+    executor.platform_mut().front_window = Some(window(manual));
+    let snap = executor.execute(keyboard(Command::RightHalf)).unwrap();
+    executor.platform_mut().front_window = Some(window(snap.applied_rect));
+    assert_eq!(
+        executor
+            .execute(keyboard(Command::Restore))
+            .unwrap()
+            .requested_rect,
+        manual
+    );
+}
+
 fn keyboard(command: Command) -> CommandInvocation {
     CommandInvocation {
         command,

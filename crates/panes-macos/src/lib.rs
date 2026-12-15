@@ -4,7 +4,7 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     fmt::Display,
-    sync::{Arc, Mutex},
+    rc::Rc,
     time::{Duration, Instant},
 };
 
@@ -14,19 +14,15 @@ mod launch_at_login;
 mod screen;
 mod window;
 
-use global_hotkey::{
-    GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState,
-    hotkey::{HotKey, HotKeyParseError},
-};
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlert, NSApplication};
 use objc2_foundation::NSString;
 use panes_core::{Command, CommandCategory, Point, Rect, WindowId};
+use panes_platform::desktop::{self, ICON_SIZE, RegisteredHotkeys, command_menu_id};
 use panes_platform::{
-    CommandInvocation, CommandSource, HotkeyBinding, LaunchAtLoginStatus, MenuEntry,
-    NativePlatform, PendingHotkeys, PlatformError, PlatformResult, ScreenInfo, WindowInfo,
-    default_hotkey_bindings, default_menu_entries, reconcile_launch_at_login,
-    toggle_launch_at_login as toggle_launch_at_login_registration,
+    CommandInvocation, HotkeyBinding, LaunchAtLoginStatus, MenuEntry, NativePlatform,
+    PlatformError, PlatformResult, ScreenInfo, WindowInfo, default_hotkey_bindings,
+    default_menu_entries, startup_login_status, toggle_login_status,
 };
 use tao::{
     event::{Event, StartCause},
@@ -51,7 +47,7 @@ pub struct MacOsPlatform {
     tray: Option<TrayState>,
     hotkeys: Option<RegisteredHotkeys>,
     windows: window::WindowCache,
-    desktop: RefCell<Option<screen::DesktopSnapshot>>,
+    desktop: RefCell<Option<Rc<screen::DesktopSnapshot>>>,
 }
 
 impl MacOsPlatform {
@@ -66,27 +62,11 @@ impl MacOsPlatform {
     }
 
     fn invocation_for_menu_id(&self, menu_id: &MenuId) -> Option<CommandInvocation> {
-        self.tray
-            .as_ref()?
-            .command_by_menu_id
-            .get(menu_id.as_ref())
-            .copied()
-            .map(|command| CommandInvocation {
-                command,
-                source: CommandSource::Menu,
-            })
+        desktop::menu_invocation(&self.tray.as_ref()?.command_by_menu_id, menu_id.as_ref())
     }
 
-    fn invocation_for_hotkey_id(&self, hotkey_id: u32) -> Option<CommandInvocation> {
-        self.hotkeys
-            .as_ref()?
-            .command_by_id
-            .get(&hotkey_id)
-            .copied()
-            .map(|command| CommandInvocation {
-                command,
-                source: CommandSource::Keyboard,
-            })
+    fn invocation_for_hotkey_id(&self, id: u32) -> Option<CommandInvocation> {
+        self.hotkeys.as_ref()?.invocation(id)
     }
 
     fn set_accessibility_trusted(&self, trusted: bool) {
@@ -126,7 +106,7 @@ impl NativePlatform for MacOsPlatform {
     }
 
     fn screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
-        let snapshot = screen::desktop_snapshot()?;
+        let snapshot = Rc::new(screen::desktop_snapshot()?);
         let screens = snapshot.screens.clone();
         self.desktop.replace(Some(snapshot));
         Ok(screens)
@@ -134,20 +114,23 @@ impl NativePlatform for MacOsPlatform {
 
     fn front_window(&self) -> PlatformResult<Option<WindowInfo>> {
         let snapshot = self.desktop_snapshot()?;
-        window::front_window_in(&self.windows, snapshot.coordinate_space)
+        window::front_window_in(&self.windows, snapshot.coordinate_space, true)
+    }
+
+    fn command_window(&self) -> PlatformResult<Option<WindowInfo>> {
+        window::front_window_in(
+            &self.windows,
+            self.desktop_snapshot()?.coordinate_space,
+            false,
+        )
+    }
+
+    fn apply_command_rect(&self, window: &WindowInfo, rect: Rect) -> PlatformResult<Rect> {
+        self.apply_frame(window.id, rect, Some(window))
     }
 
     fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> PlatformResult<Rect> {
-        let snapshot = self.desktop_snapshot()?;
-        let result = window::set_window_rect_in(
-            &self.windows,
-            window_id,
-            rect,
-            snapshot.coordinate_space,
-            &snapshot.screens,
-        );
-        self.desktop.take();
-        result
+        self.apply_frame(window_id, rect, None)
     }
 
     fn forget_window(&self, window_id: WindowId) {
@@ -155,36 +138,7 @@ impl NativePlatform for MacOsPlatform {
     }
 
     fn register_hotkeys(&mut self, bindings: &[HotkeyBinding]) -> PlatformResult<()> {
-        let manager = GlobalHotKeyManager::new()
-            .map_err(|error| native_error("failed to create macOS hotkey manager", error))?;
-        let mut keys = Vec::with_capacity(bindings.len());
-        let mut command_by_id = HashMap::with_capacity(bindings.len());
-
-        for binding in bindings {
-            let hotkey = match parse_hotkey(binding) {
-                Ok(hotkey) => hotkey,
-                Err(error) => {
-                    eprintln!("panes skipped a hotkey: {error:?}");
-                    continue;
-                }
-            };
-            if let Err(error) = manager.register(hotkey) {
-                eprintln!(
-                    "panes skipped hotkey {} for {}: {error}",
-                    binding.accelerator,
-                    binding.command.label()
-                );
-                continue;
-            }
-            command_by_id.insert(hotkey.id(), binding.command);
-            keys.push(hotkey);
-        }
-
-        self.hotkeys = Some(RegisteredHotkeys {
-            _manager: manager,
-            _keys: keys,
-            command_by_id,
-        });
+        self.hotkeys = Some(RegisteredHotkeys::register(bindings)?);
         Ok(())
     }
 
@@ -231,12 +185,31 @@ impl MacOsPlatform {
         });
         Ok(())
     }
-    fn desktop_snapshot(&self) -> PlatformResult<screen::DesktopSnapshot> {
+    fn apply_frame(
+        &self,
+        window_id: WindowId,
+        rect: Rect,
+        observed: Option<&WindowInfo>,
+    ) -> PlatformResult<Rect> {
+        let snapshot = self.desktop_snapshot()?;
+        let result = window::set_window_rect_in(
+            &self.windows,
+            window_id,
+            rect,
+            snapshot.coordinate_space,
+            &snapshot.screens,
+            observed,
+        );
+        self.desktop.take();
+        result
+    }
+
+    fn desktop_snapshot(&self) -> PlatformResult<Rc<screen::DesktopSnapshot>> {
         if let Some(snapshot) = self.desktop.borrow().clone() {
             return Ok(snapshot);
         }
 
-        let snapshot = screen::desktop_snapshot()?;
+        let snapshot = Rc::new(screen::desktop_snapshot()?);
         self.desktop.replace(Some(snapshot.clone()));
         Ok(snapshot)
     }
@@ -246,7 +219,7 @@ pub fn run_keyboard_menu_app() -> ! {
     run_keyboard_menu_app_with_handler(
         default_menu_entries(),
         default_hotkey_bindings(),
-        false,
+        None,
         |invocation, repeats| {
             println!(
                 "received {:?} command from {:?} (x{repeats})",
@@ -266,7 +239,7 @@ pub fn run_keyboard_menu_app() -> ! {
 pub fn run_keyboard_menu_app_with_handler<F, G>(
     menu_entries: Vec<MenuEntry>,
     hotkey_bindings: Vec<HotkeyBinding>,
-    launch_at_login: bool,
+    launch_at_login: Option<bool>,
     mut handle_command: F,
     mut persist_launch_at_login: G,
 ) -> !
@@ -286,29 +259,33 @@ where
     }));
 
     let proxy = event_loop.create_proxy();
-    let pending_hotkeys = Arc::new(Mutex::new(PendingHotkeys::default()));
-    let hotkey_queue = Arc::clone(&pending_hotkeys);
-    GlobalHotKeyEvent::set_event_handler(Some(move |event: GlobalHotKeyEvent| {
-        if event.state() != HotKeyState::Pressed {
-            return;
-        }
-        let should_wake = hotkey_queue
-            .lock()
-            .is_ok_and(|mut queue| queue.enqueue(event.id()));
-        if should_wake {
-            let _ = proxy.send_event(UserEvent::HotkeysReady);
-        }
-    }));
+    let pending_hotkeys = desktop::listen(move || {
+        let _ = proxy.send_event(UserEvent::HotkeysReady);
+    });
 
     let mut platform = MacOsPlatform::new();
     let mut next_accessibility_check = None;
+    let mut quitting = false;
 
     event_loop.run(move |event, _, control_flow| {
+        if matches!(&event, Event::UserEvent(UserEvent::Menu(event)) if event.id() == QUIT_MENU_ID)
+        {
+            quitting = true;
+        }
+        if quitting {
+            *control_flow = if window::try_stop_writes() {
+                ControlFlow::Exit
+            } else {
+                // Keep pumping AppKit events while a frame write finishes.
+                ControlFlow::WaitUntil(Instant::now() + Duration::from_millis(20))
+            };
+            return;
+        }
         *control_flow = next_accessibility_check.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let launch_status = reconciled_launch_at_login_status(&platform, launch_at_login);
+                let launch_status = startup_login_status(&platform, launch_at_login);
                 if let Err(error) = platform
                     .show_tray_menu_with_launch_status(&menu_entries, launch_status)
                     .and_then(|()| platform.register_hotkeys(&hotkey_bindings))
@@ -342,11 +319,6 @@ where
                 }
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
-                if event.id() == QUIT_MENU_ID {
-                    *control_flow = ControlFlow::Exit;
-                    return;
-                }
-
                 if event.id() == ACCESSIBILITY_MENU_ID {
                     let trusted = accessibility_authorization::prompt();
                     platform.set_accessibility_trusted(trusted);
@@ -370,7 +342,10 @@ where
                 }
 
                 if event.id() == LAUNCH_AT_LOGIN_MENU_ID {
-                    toggle_launch_at_login(&platform, &mut persist_launch_at_login);
+                    platform.set_launch_at_login_status(toggle_login_status(
+                        &platform,
+                        &mut persist_launch_at_login,
+                    ));
                     return;
                 }
 
@@ -400,12 +375,6 @@ struct TrayState {
     command_by_menu_id: HashMap<String, Command>,
     accessibility_item: MenuItem,
     launch_at_login_item: CheckMenuItem,
-}
-
-struct RegisteredHotkeys {
-    _manager: GlobalHotKeyManager,
-    _keys: Vec<HotKey>,
-    command_by_id: HashMap<u32, Command>,
 }
 
 #[derive(Debug)]
@@ -531,51 +500,6 @@ fn launch_at_login_menu_item_state(status: LaunchAtLoginStatus) -> (&'static str
     }
 }
 
-fn reconciled_launch_at_login_status(
-    platform: &MacOsPlatform,
-    desired: bool,
-) -> LaunchAtLoginStatus {
-    match reconcile_launch_at_login(platform, desired) {
-        Ok(status) => status,
-        Err(error) => {
-            eprintln!("panes could not reconcile macOS launch at login: {error:?}");
-            platform
-                .launch_at_login_status()
-                .unwrap_or(LaunchAtLoginStatus::Unavailable)
-        }
-    }
-}
-
-fn toggle_launch_at_login(
-    platform: &MacOsPlatform,
-    persist: &mut impl FnMut(bool) -> Result<(), String>,
-) {
-    match toggle_launch_at_login_registration(platform, persist) {
-        Ok(status) => platform.set_launch_at_login_status(status),
-        Err(error) => {
-            eprintln!("panes could not toggle macOS launch at login: {error}");
-            platform.set_launch_at_login_status(
-                platform
-                    .launch_at_login_status()
-                    .unwrap_or(LaunchAtLoginStatus::Unavailable),
-            );
-        }
-    }
-}
-
-fn parse_hotkey(binding: &HotkeyBinding) -> Result<HotKey, PlatformError> {
-    binding
-        .accelerator
-        .parse::<HotKey>()
-        .map_err(|error: HotKeyParseError| {
-            PlatformError::Native(format!(
-                "invalid hotkey {} for {}: {error}",
-                binding.accelerator,
-                binding.command.label()
-            ))
-        })
-}
-
 /// Shows a native alert listing every enabled action and its shortcut.
 fn show_guide(entries: &[MenuEntry]) {
     let Some(mtm) = MainThreadMarker::new() else {
@@ -651,71 +575,13 @@ fn pretty_accelerator(accelerator: &str) -> String {
         .collect()
 }
 
-fn command_menu_id(command: Command) -> String {
-    format!("panes.command.{}", command.id())
-}
-
 fn panes_icon() -> PlatformResult<Icon> {
-    const SIZE: usize = 32;
-    let mut rgba = vec![0; SIZE * SIZE * 4];
-
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let offset = (y * SIZE + x) * 4;
-            rgba[offset + 3] = icon_alpha(x, y);
-        }
-    }
-
-    Icon::from_rgba(rgba, SIZE as u32, SIZE as u32)
-        .map_err(|error| native_error("failed to create tray icon", error))
-}
-
-fn icon_alpha(x: usize, y: usize) -> u8 {
-    const SAMPLES_PER_AXIS: usize = 4;
-    let mut covered_samples = 0;
-
-    for sample_y in 0..SAMPLES_PER_AXIS {
-        for sample_x in 0..SAMPLES_PER_AXIS {
-            let point_x = x as f32 + (sample_x as f32 + 0.5) / SAMPLES_PER_AXIS as f32;
-            let point_y = y as f32 + (sample_y as f32 + 0.5) / SAMPLES_PER_AXIS as f32;
-            if icon_contains(point_x, point_y) {
-                covered_samples += 1;
-            }
-        }
-    }
-
-    (covered_samples * u8::MAX as usize / (SAMPLES_PER_AXIS * SAMPLES_PER_AXIS)) as u8
-}
-
-fn icon_contains(x: f32, y: f32) -> bool {
-    let outer_frame = rounded_rect_contains(x, y, 4.0, 4.0, 28.0, 28.0, 5.5)
-        && !rounded_rect_contains(x, y, 7.0, 7.0, 25.0, 25.0, 2.5);
-    let vertical_divider = (14.5..=17.5).contains(&x) && (7.0..=25.0).contains(&y);
-    let horizontal_divider = (14.5..=17.5).contains(&y) && (7.0..=25.0).contains(&x);
-
-    outer_frame || vertical_divider || horizontal_divider
-}
-
-fn rounded_rect_contains(
-    x: f32,
-    y: f32,
-    left: f32,
-    top: f32,
-    right: f32,
-    bottom: f32,
-    radius: f32,
-) -> bool {
-    if !(left..=right).contains(&x) || !(top..=bottom).contains(&y) {
-        return false;
-    }
-
-    let nearest_x = x.clamp(left + radius, right - radius);
-    let nearest_y = y.clamp(top + radius, bottom - radius);
-    let horizontal_distance = x - nearest_x;
-    let vertical_distance = y - nearest_y;
-
-    horizontal_distance.mul_add(horizontal_distance, vertical_distance * vertical_distance)
-        <= radius * radius
+    Icon::from_rgba(
+        desktop::icon_pixels([0, 0, 0]),
+        ICON_SIZE as u32,
+        ICON_SIZE as u32,
+    )
+    .map_err(|error| native_error("failed to create tray icon", error))
 }
 
 fn native_error(context: impl Display, error: impl Display) -> PlatformError {
@@ -725,6 +591,7 @@ fn native_error(context: impl Display, error: impl Display) -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use desktop::{icon_alpha, parse_hotkey};
 
     #[test]
     fn default_hotkey_bindings_all_parse() {
