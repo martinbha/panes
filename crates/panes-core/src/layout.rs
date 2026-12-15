@@ -66,7 +66,17 @@ pub fn calculate(request: LayoutRequest, config: &LayoutConfig) -> LayoutResult 
 
     LayoutResult {
         command: request.command,
-        rect: apply_gap(rect, screen, request.command, config.gap),
+        rect: apply_gap(
+            Rect::new(
+                rect.min_x(),
+                rect.min_y(),
+                rect.size.width.max(1.0),
+                rect.size.height.max(1.0),
+            ),
+            screen,
+            request.command,
+            config.gap,
+        ),
     }
 }
 
@@ -226,34 +236,25 @@ fn apply_gap(rect: Rect, screen: Rect, command: Command, gap: f64) -> Rect {
         | Command::Shrink => rect,
         _ => {
             let touched_edges = screen_edges(rect, screen);
-            let interior_gap = gap / 2.0;
-            let left = if touched_edges.contains(Edge::LEFT) {
-                gap
-            } else {
-                interior_gap
+            let inset = |extent: f64, start, end| {
+                let weight = |edge| {
+                    if touched_edges.contains(edge) {
+                        1.0
+                    } else {
+                        0.5
+                    }
+                };
+                let total = weight(start) + weight(end);
+                let spacing = gap.min((extent - 1.0) / total);
+                (spacing * weight(start), (extent - spacing * total).max(1.0))
             };
-            let right = if touched_edges.contains(Edge::RIGHT) {
-                gap
+            let (left, width) = if command == Command::MaximizeHeight {
+                (0.0, rect.size.width)
             } else {
-                interior_gap
+                inset(rect.size.width, Edge::LEFT, Edge::RIGHT)
             };
-            let top = if touched_edges.contains(Edge::TOP) {
-                gap
-            } else {
-                interior_gap
-            };
-            let bottom = if touched_edges.contains(Edge::BOTTOM) {
-                gap
-            } else {
-                interior_gap
-            };
-
-            Rect::new(
-                rect.min_x() + left,
-                rect.min_y() + bottom,
-                (rect.size.width - left - right).max(0.0),
-                (rect.size.height - bottom - top).max(0.0),
-            )
+            let (bottom, height) = inset(rect.size.height, Edge::BOTTOM, Edge::TOP);
+            Rect::new(rect.min_x() + left, rect.min_y() + bottom, width, height)
         }
     }
 }
@@ -537,6 +538,46 @@ mod tests {
         let small = Rect::new(500.0, 400.0, 200.0, 150.0);
 
         assert_eq!(resize(Command::Shrink, small), small);
+    }
+
+    #[test]
+    fn maximize_height_preserves_width_across_repeated_gaps() {
+        let config = LayoutConfig {
+            gap: 10.0,
+            ..Default::default()
+        };
+        let mut request = LayoutRequest {
+            command: Command::MaximizeHeight,
+            window: Rect::new(100., 100., 200., 100.),
+            screen: Rect::new(0., 0., 1000., 800.),
+        };
+        for _ in 0..3 {
+            request.window = calculate(request, &config).rect;
+            assert_eq!(request.window, Rect::new(100., 10., 200., 780.));
+        }
+    }
+
+    #[test]
+    fn extreme_spacing_and_splits_keep_positive_dimensions() {
+        let config = LayoutConfig {
+            gap: f64::MAX,
+            horizontal_split: 0.00001,
+            ..Default::default()
+        };
+        for command in [Command::LeftHalf, Command::BottomRight, Command::Maximize] {
+            let screen = Rect::new(-1000., 0., 1000., 800.);
+            let rect = calculate(
+                LayoutRequest {
+                    command,
+                    window: screen,
+                    screen,
+                },
+                &config,
+            )
+            .rect;
+            assert!(rect.is_valid() && rect.size.width >= 1. && rect.size.height >= 1.);
+            assert!(rect.max_x() <= screen.max_x() && rect.max_y() <= screen.max_y());
+        }
     }
 
     #[test]
