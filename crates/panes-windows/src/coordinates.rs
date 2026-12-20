@@ -59,8 +59,34 @@ pub(crate) fn rounded_i32(value: f64) -> Option<i32> {
     (rounded >= f64::from(i32::MIN) && rounded <= f64::from(i32::MAX)).then_some(rounded as i32)
 }
 
+#[cfg(any(target_os = "windows", test))]
+pub(crate) fn frame_changes(
+    before: Rect,
+    (x, y, width, height): (i32, i32, i32, i32),
+    resizable: bool,
+) -> (bool, bool) {
+    let moving = before.origin.x != f64::from(x) || before.origin.y != f64::from(y);
+    let resizing = resizable
+        && (before.size.width != f64::from(width) || before.size.height != f64::from(height));
+    (moving, resizing)
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_changes_requested_native_dimensions() {
+        let before = panes_core::Rect::new(-100., 0., 800., 600.);
+        for (target, resizable, expected) in [
+            ((-100, 0, 800, 600), true, (false, false)),
+            ((0, 0, 800, 600), true, (true, false)),
+            ((-100, 0, 800, 700), true, (false, true)),
+            ((0, 0, 900, 600), true, (true, true)),
+            ((0, 0, 900, 600), false, (true, false)),
+        ] {
+            assert_eq!(super::frame_changes(before, target, resizable), expected);
+        }
+    }
+
     use panes_core::{Command, LayoutConfig, LayoutRequest, calculate};
 
     use super::*;

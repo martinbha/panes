@@ -35,16 +35,16 @@ use windows::{
                 GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
                 GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
                 GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-                IsZoomed, MONITORINFOF_PRIMARY, SW_RESTORE, SWP_NOACTIVATE, SWP_NOOWNERZORDER,
-                SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
-                WS_CHILD, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+                IsZoomed, MONITORINFOF_PRIMARY, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
+                SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
+                WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_EX_TOOLWINDOW, WS_THICKFRAME,
             },
         },
     },
     core::BOOL,
 };
 
-use crate::coordinates::{CoordinateSpace, rect_from_edges, rounded_i32};
+use crate::coordinates::{CoordinateSpace, frame_changes, rect_from_edges, rounded_i32};
 
 const QUIT_MENU_ID: &str = "panes.quit";
 const LAUNCH_AT_LOGIN_MENU_ID: &str = "panes.launch-at-login";
@@ -158,36 +158,33 @@ impl NativePlatform for WindowsPlatform {
                 let _ = unsafe { ShowWindow(window, SW_RESTORE) };
             }
 
+            let before = rect_from_win32(native_window_bounds(window)?);
+            let current = space.native_rect_to_panes(before);
             let is_resizable = window_style(window) & WS_THICKFRAME == WS_THICKFRAME;
             let target = if is_resizable {
                 rect
             } else {
-                let current = window_rect(window, space)?;
                 let work_area = destination_work_area(space, rect)?;
                 align_constrained_rect(current, rect, work_area)
             };
             let (x, y, width, height) = native_rect(space.panes_rect_to_native(target))?;
 
-            // SAFETY: `window` is valid and the integer coordinates were range checked above.
-            unsafe {
-                SetWindowPos(
-                    window,
-                    None,
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE
-                        | SWP_NOOWNERZORDER
-                        | SWP_NOZORDER
-                        | if is_resizable {
-                            Default::default()
-                        } else {
-                            SWP_NOSIZE
-                        },
-                )
+            // Compare in native pixels after rounding and restoring maximized windows.
+            let (moving, resizing) = frame_changes(before, (x, y, width, height), is_resizable);
+            if !moving && !resizing {
+                return Ok(current);
             }
-            .map_err(|error| native_error("failed to move or resize Windows window", error))?;
+            let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOZORDER;
+            if !moving {
+                flags |= SWP_NOMOVE;
+            }
+            if !resizing {
+                flags |= SWP_NOSIZE;
+            }
+
+            // SAFETY: `window` is valid and the integer coordinates were range checked above.
+            unsafe { SetWindowPos(window, None, x, y, width, height, flags) }
+                .map_err(|error| native_error("failed to move or resize Windows window", error))?;
 
             window_rect(window, space)
         })();
@@ -611,6 +608,7 @@ fn window_info(
     // SAFETY: `window` is returned by GetForegroundWindow and `process_id` is writable storage.
     unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
 
+    let bounds = native_window_bounds(window)?;
     Ok(WindowInfo {
         id: WindowId(window.0 as usize as u64),
         app_id: format!("pid:{process_id}"),
@@ -620,13 +618,13 @@ fn window_info(
         } else {
             String::new()
         },
-        rect: window_rect(window, space)?,
+        rect: space.native_rect_to_panes(rect_from_win32(bounds)),
         is_resizable: style & WS_THICKFRAME == WS_THICKFRAME,
         // The runtime turns these states into clear unsupported-window errors rather than trying
         // to move a window the operating system or application has made unavailable.
         is_minimized: unsafe { IsIconic(window).as_bool() },
         is_hidden: !unsafe { IsWindowVisible(window).as_bool() },
-        is_fullscreen: is_fullscreen_window(window),
+        is_fullscreen: is_fullscreen_window(window, bounds),
     })
 }
 
@@ -653,7 +651,7 @@ fn process_generation(process_id: u32) -> u64 {
     })
 }
 
-fn is_fullscreen_window(window: HWND) -> bool {
+fn is_fullscreen_window(window: HWND, window_rect: RECT) -> bool {
     // Maximized windows are intentionally supported: `set_window_rect` restores them before
     // applying a frame. Borderless fullscreen windows cover the monitor without being zoomed.
     if unsafe { IsZoomed(window).as_bool() } {
@@ -669,10 +667,7 @@ fn is_fullscreen_window(window: HWND) -> bool {
         cbSize: size_of::<MONITORINFO>() as u32,
         ..MONITORINFO::default()
     };
-    let mut window_rect = RECT::default();
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut monitor_info).as_bool() }
-        || unsafe { GetWindowRect(window, &mut window_rect) }.is_err()
-    {
+    if !unsafe { GetMonitorInfoW(monitor, &raw mut monitor_info).as_bool() } {
         return false;
     }
 
@@ -693,11 +688,15 @@ fn is_shell_or_tool_window(window: HWND) -> bool {
 }
 
 fn window_rect(window: HWND, space: CoordinateSpace) -> PlatformResult<Rect> {
+    Ok(space.native_rect_to_panes(rect_from_win32(native_window_bounds(window)?)))
+}
+
+fn native_window_bounds(window: HWND) -> PlatformResult<RECT> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is valid writable storage and the caller supplies a valid HWND.
     unsafe { GetWindowRect(window, &mut rect) }
         .map_err(|error| native_error("failed to read Windows window rectangle", error))?;
-    Ok(space.native_rect_to_panes(rect_from_win32(rect)))
+    Ok(rect)
 }
 
 fn window_title(window: HWND) -> String {
