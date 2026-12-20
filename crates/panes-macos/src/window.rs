@@ -20,6 +20,7 @@ use accessibility_sys::{
     kAXSystemFloatingWindowSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole, pid_t,
 };
 use core_foundation::{
+    array::CFArray,
     base::{CFType, CFTypeRef, TCFType},
     boolean::CFBoolean,
     string::CFString,
@@ -108,10 +109,6 @@ pub(crate) fn front_window_in(
         return Ok(None);
     };
 
-    if !is_window(&window)? {
-        return Ok(None);
-    }
-
     let info = window_info(&window, space, cache.id_for(&window), include_title)?;
     cache.remember(info.id, window);
 
@@ -180,6 +177,9 @@ pub(crate) fn set_window_rect_in(
         return Err(PlatformError::Unsupported(
             "window manager is shutting down",
         ));
+    }
+    if native_rects_match(current_native_rect, requested_native_rect) {
+        return Ok(space.native_rect_to_panes(current_native_rect));
     }
     let _restore = RestoreEnhancedUi(temporarily_disable_enhanced_user_interface(&window));
     apply_window_frame(
@@ -299,7 +299,7 @@ fn write_window_frame(
             ),
         );
     }
-    if set_size {
+    if set_size && (set_position || first_error.is_some()) {
         remember_first_error(
             first_error,
             set_ax_size(
@@ -410,6 +410,16 @@ fn focused_application(system: &AXUIElement) -> PlatformResult<Option<AXUIElemen
             return Ok(frontmost_application());
         }
         Err(error) => {
+            // The system-wide lookup can fail even when the frontmost app
+            // responds to direct window queries. Resolve it afresh each time.
+            if matches!(
+                error,
+                AccessibilityError::Ax(accessibility_sys::kAXErrorCannotComplete)
+            ) {
+                if let Some(app) = frontmost_application() {
+                    return Ok(Some(app));
+                }
+            }
             return Err(map_accessibility_error(
                 "failed to read focused macOS application",
                 error,
@@ -534,17 +544,57 @@ fn process_generation(pid: pid_t) -> u64 {
         .saturating_add(info.pbi_start_tvusec)
 }
 
+// Read related attributes in one round trip. Fall back to individual reads
+// for apps that reject a batch or return per-attribute errors.
+fn attribute_pair(window: &AXUIElement, names: [&'static str; 2]) -> Option<(CFType, CFType)> {
+    let keys = CFArray::from_CFTypes(&names.map(CFString::from_static_string));
+    let mut values = std::ptr::null();
+    // SAFETY: Both input objects live through the call and values is a valid out pointer.
+    let error = unsafe {
+        accessibility_sys::AXUIElementCopyMultipleAttributeValues(
+            window.as_concrete_TypeRef(),
+            keys.as_concrete_TypeRef(),
+            accessibility_sys::kAXCopyMultipleAttributeOptionStopOnError,
+            &mut values,
+        )
+    };
+    if values.is_null() {
+        return None;
+    }
+    // SAFETY: Copy returns an owned array of Core Foundation objects.
+    let values = unsafe { CFArray::<CFType>::wrap_under_create_rule(values) };
+    if error != accessibility_sys::kAXErrorSuccess || values.len() != 2 {
+        return None;
+    }
+    Some((values.get(0)?.clone(), values.get(1)?.clone()))
+}
+
 fn is_window(window: &AXUIElement) -> PlatformResult<bool> {
+    if let Some((role, subrole)) = attribute_pair(
+        window,
+        [
+            accessibility_sys::kAXRoleAttribute,
+            accessibility_sys::kAXSubroleAttribute,
+        ],
+    ) {
+        if let (Some(role), Some(subrole)) =
+            (role.downcast::<CFString>(), subrole.downcast::<CFString>())
+        {
+            return Ok(role == kAXWindowRole && allowed_subrole(&subrole.to_string()));
+        }
+    }
     if optional_cf_string(window, &AXAttribute::role())?.as_deref() != Some(kAXWindowRole) {
         return Ok(false);
     }
 
     let subrole = optional_cf_string(window, &AXAttribute::subrole())?;
-    Ok(!subrole.as_deref().is_some_and(|subrole| {
-        subrole == kAXSystemDialogSubrole
-            || subrole == kAXFloatingWindowSubrole
-            || subrole == kAXSystemFloatingWindowSubrole
-    }))
+    Ok(subrole.as_deref().is_none_or(allowed_subrole))
+}
+
+fn allowed_subrole(subrole: &str) -> bool {
+    subrole != kAXSystemDialogSubrole
+        && subrole != kAXFloatingWindowSubrole
+        && subrole != kAXSystemFloatingWindowSubrole
 }
 
 fn window_rect(window: &AXUIElement, space: CoordinateSpace) -> PlatformResult<Rect> {
@@ -552,8 +602,21 @@ fn window_rect(window: &AXUIElement, space: CoordinateSpace) -> PlatformResult<R
 }
 
 fn native_window_rect(window: &AXUIElement) -> PlatformResult<Rect> {
-    let position = ax_point(window, kAXPositionAttribute)?;
-    let size = ax_size(window, kAXSizeAttribute)?;
+    if let Some((position, size)) = attribute_pair(window, [kAXPositionAttribute, kAXSizeAttribute])
+    {
+        if let Ok(rect) = decode_rect(position, size) {
+            return Ok(rect);
+        }
+    }
+    decode_rect(
+        ax_value(window, kAXPositionAttribute)?,
+        ax_value(window, kAXSizeAttribute)?,
+    )
+}
+
+fn decode_rect(position: CFType, size: CFType) -> PlatformResult<Rect> {
+    let position = ax_point(position, kAXPositionAttribute)?;
+    let size = ax_size(size, kAXSizeAttribute)?;
 
     Ok(Rect::new(position.x, position.y, size.width, size.height))
 }
@@ -618,8 +681,8 @@ fn is_size_settable(window: &AXUIElement) -> bool {
     window.is_settable(&attribute).unwrap_or(false)
 }
 
-fn ax_point(element: &AXUIElement, name: &'static str) -> PlatformResult<CGPoint> {
-    let value = ax_value(element, name, kAXValueTypeCGPoint)?;
+fn ax_point(value: CFType, name: &'static str) -> PlatformResult<CGPoint> {
+    let value = checked_value(value, name, kAXValueTypeCGPoint)?;
     let ax_value = value.as_CFTypeRef() as AXValueRef;
     let mut point = CGPoint::new(0.0, 0.0);
 
@@ -640,8 +703,8 @@ fn ax_point(element: &AXUIElement, name: &'static str) -> PlatformResult<CGPoint
     }
 }
 
-fn ax_size(element: &AXUIElement, name: &'static str) -> PlatformResult<CGSize> {
-    let value = ax_value(element, name, kAXValueTypeCGSize)?;
+fn ax_size(value: CFType, name: &'static str) -> PlatformResult<CGSize> {
+    let value = checked_value(value, name, kAXValueTypeCGSize)?;
     let ax_value = value.as_CFTypeRef() as AXValueRef;
     let mut size = CGSize::new(0.0, 0.0);
 
@@ -714,16 +777,16 @@ fn set_ax_value(
     }
 }
 
-fn ax_value(
-    element: &AXUIElement,
-    name: &'static str,
-    expected_type: u32,
-) -> PlatformResult<CFType> {
+fn ax_value(element: &AXUIElement, name: &'static str) -> PlatformResult<CFType> {
     let attribute = AXAttribute::<CFType>::new(&CFString::from_static_string(name));
     let value = element
         .attribute(&attribute)
         .map_err(|error| map_accessibility_error("failed to read macOS AXValue", error))?;
 
+    Ok(value)
+}
+
+fn checked_value(value: CFType, name: &'static str, expected_type: u32) -> PlatformResult<CFType> {
     // SAFETY: AXValueGetTypeID is a pure CoreFoundation type-id lookup.
     if value.type_of() != unsafe { AXValueGetTypeID() } {
         return Err(PlatformError::Native(format!(
@@ -771,6 +834,30 @@ fn ax_error(context: &'static str, error: AXError) -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batched_geometry_requires_position_then_size() {
+        let point = CGPoint::new(-52.0, 41.0);
+        let size = CGSize::new(640.0, 480.0);
+        // SAFETY: Each pointer matches its AXValue type and Create returns owned objects.
+        let (position, dimensions) = unsafe {
+            (
+                CFType::wrap_under_create_rule(AXValueCreate(
+                    kAXValueTypeCGPoint,
+                    std::ptr::from_ref(&point).cast(),
+                ) as CFTypeRef),
+                CFType::wrap_under_create_rule(AXValueCreate(
+                    kAXValueTypeCGSize,
+                    std::ptr::from_ref(&size).cast(),
+                ) as CFTypeRef),
+            )
+        };
+        assert_eq!(
+            decode_rect(position.clone(), dimensions.clone()).unwrap(),
+            Rect::new(-52.0, 41.0, 640.0, 480.0)
+        );
+        assert!(decode_rect(dimensions, position).is_err());
+    }
 
     #[test]
     fn shutdown_defers_exit_during_a_frame_write() {
