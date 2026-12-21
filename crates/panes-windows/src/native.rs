@@ -776,4 +776,47 @@ mod tests {
 
         assert_ne!(process_generation(process_id), u64::from(process_id));
     }
+
+    #[test]
+    fn window_snapshot_matches_native_bounds_and_filters_tool_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        for style in [WINDOW_EX_STYLE::default(), WS_EX_TOOLWINDOW] {
+            // SAFETY: use a hidden, thread-owned window of a built-in Win32 class.
+            let window = unsafe {
+                CreateWindowExW(
+                    style,
+                    w!("STATIC"),
+                    w!("Panes test"),
+                    WS_OVERLAPPEDWINDOW,
+                    10,
+                    20,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            let candidate = candidate_window(window);
+            let mut bounds = RECT::default();
+            // SAFETY: the handle belongs to this thread and bounds is writable.
+            let read = unsafe { GetWindowRect(window, &mut bounds) };
+            // SAFETY: release the test window before checking the results.
+            unsafe { DestroyWindow(window) }.unwrap();
+            read.unwrap();
+            if style == WS_EX_TOOLWINDOW {
+                assert!(candidate.unwrap().is_none());
+            } else {
+                let info = candidate.unwrap().unwrap();
+                assert_eq!(info.rcWindow, bounds);
+                assert!(info.dwStyle.contains(WS_THICKFRAME));
+            }
+        }
+    }
 }
