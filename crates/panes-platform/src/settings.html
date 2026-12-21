@@ -247,9 +247,11 @@ function list() {
     button.id = row.id;
     button.setAttribute('aria-label',row.label+', '+button.textContent);
     button.onclick = () => {
-      if (recording) return stop();
-      recording = {row,button};
+      if (recording?.button === button) return stop();
+      stop();
+      // WebKit can blur the previous button synchronously during focus().
       button.focus();
+      recording = {row,button};
       button.classList.add('listening');
       button.textContent = 'Press keys…';
       send('record');
