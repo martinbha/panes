@@ -1,0 +1,23 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="640" height="380" viewBox="0 0 640 380">
+  <!-- Finder places the two 112-point icons at (156, 194) and (484, 194). -->
+  <defs>
+    <linearGradient id="paper" x2="1" y2="1">
+      <stop stop-color="#ecf5ff"/>
+      <stop offset=".5" stop-color="#f8f9ff"/>
+      <stop offset="1" stop-color="#f0edff"/>
+    </linearGradient>
+    <linearGradient id="brand">
+      <stop stop-color="#1877f2"/>
+      <stop offset="1" stop-color="#6046d8"/>
+    </linearGradient>
+  </defs>
+  <rect width="640" height="380" fill="url(#paper)"/>
+  <g fill="none" stroke="url(#brand)" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M286 194h68m-13-13 13 13-13 13"/>
+  </g>
+  <g font-family="Helvetica Neue, Helvetica, sans-serif" text-anchor="middle">
+    <text x="320" y="64" fill="#182443" font-size="32" font-weight="bold">Install Panes</text>
+    <text x="320" y="95" fill="#47516a" font-size="16">Drag Panes to Applications, then open it from there.</text>
+    <text x="320" y="342" fill="#575f7c" font-size="14">On first launch, allow Panes in Privacy &amp; Security → Accessibility.</text>
+  </g>
+</svg>
