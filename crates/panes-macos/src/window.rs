@@ -177,9 +177,6 @@ pub(crate) fn set_window_rect_in(
         ))
         .is_some_and(|(source, destination)| source != destination);
 
-    // Chromium-based apps can enable this application-level accessibility
-    // mode, which prevents ordinary window frame updates. Disable it around
-    // the write when present and restore the previous state afterwards.
     let _write = FRAME_WRITE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -188,10 +185,6 @@ pub(crate) fn set_window_rect_in(
             "window manager is shutting down",
         ));
     }
-    if native_rects_match(current_native_rect, requested_native_rect) {
-        return Ok(space.native_rect_to_panes(current_native_rect));
-    }
-    let _restore = RestoreEnhancedUi(temporarily_disable_enhanced_user_interface(&window));
     apply_window_frame(
         &window,
         space,
@@ -219,58 +212,53 @@ fn apply_window_frame(
     moved_across_displays: bool,
     can_resize: bool,
 ) -> PlatformResult<Rect> {
-    let target = if can_resize {
+    let target = if can_resize || native_rects_match(current, requested) {
         requested
     } else {
         align_constrained_rect(current, requested, destination_work_area)
     };
-    let size_changed = !coordinates_match(current.size.width, target.size.width)
-        || !coordinates_match(current.size.height, target.size.height);
-    let position_changed = !coordinates_match(current.origin.x, target.origin.x)
-        || !coordinates_match(current.origin.y, target.origin.y);
-    let mut first_error = None;
+    let size_changed = can_resize && !sizes_match(current, target);
+    let position_changed = !positions_match(current, target);
+    if !size_changed && !position_changed {
+        // A fixed-size window may already be aligned inside the requested zone.
+        return Ok(space.native_rect_to_panes(current));
+    }
 
-    write_window_frame(
+    // Chromium-based apps can enable this application-level accessibility
+    // mode, which prevents ordinary window frame updates. Disable it around
+    // the write when present and restore the previous state afterwards.
+    let _restore = RestoreEnhancedUi(temporarily_disable_enhanced_user_interface(window));
+    let mut first_error = None;
+    let mut applied = write_window_frame(
         window,
         target,
-        can_resize && size_changed,
+        size_changed,
         position_changed,
+        moved_across_displays,
         &mut first_error,
-    );
+    )?;
 
-    let mut applied = native_window_rect(window)?;
-    if moved_across_displays
-        && can_resize
-        && !coordinates_match(applied.size.height, target.size.height)
-    {
-        // Retry the complete frame when the destination display's height has
-        // not taken yet. A final delayed attempt gives the target app time to
-        // process the display transition before sizing it again.
-        write_window_frame(window, target, true, true, &mut first_error);
-        applied = native_window_rect(window)?;
-        if !coordinates_match(applied.size.height, target.size.height) {
-            thread::sleep(Duration::from_millis(25));
-            write_window_frame(window, target, true, true, &mut first_error);
-            applied = native_window_rect(window)?;
+    // Give the target app time to process a display transition if the
+    // destination height still hasn't taken after an immediate retry.
+    if moved_across_displays && can_resize {
+        for attempt in 0..2 {
+            if coordinates_match(applied.size.height, target.size.height) {
+                break;
+            }
+            if attempt == 1 {
+                thread::sleep(Duration::from_millis(25));
+            }
+            applied = write_window_frame(window, target, true, true, true, &mut first_error)?;
         }
     }
 
     let aligned = align_constrained_rect(applied, requested, destination_work_area);
-    if !coordinates_match(applied.origin.x, aligned.origin.x)
-        || !coordinates_match(applied.origin.y, aligned.origin.y)
-    {
-        remember_first_error(
-            &mut first_error,
-            set_ax_point(
-                window,
-                kAXPositionAttribute,
-                CGPoint::new(aligned.origin.x, aligned.origin.y),
-            ),
-        );
+    if !positions_match(applied, aligned) {
+        remember_first_error(&mut first_error, set_position(window, aligned));
         applied = native_window_rect(window)?;
     }
 
-    if native_rects_match(applied, current) && !native_rects_match(requested, current) {
+    if native_rects_match(applied, current) {
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -282,43 +270,30 @@ fn apply_window_frame(
 fn write_window_frame(
     window: &AXUIElement,
     target: Rect,
-    set_size: bool,
-    set_position: bool,
+    resize: bool,
+    reposition: bool,
+    moved_across_displays: bool,
     first_error: &mut Option<PlatformError>,
-) {
-    // macOS can constrain an AXSize update to the display the window is
-    // currently on. Resizing before and after the position update lets the
-    // destination display apply its own constraints.
-    if set_size {
-        remember_first_error(
-            first_error,
-            set_ax_size(
-                window,
-                kAXSizeAttribute,
-                CGSize::new(target.size.width, target.size.height),
-            ),
-        );
+) -> PlatformResult<Rect> {
+    if resize {
+        remember_first_error(first_error, set_size(window, target));
     }
-    if set_position {
-        remember_first_error(
-            first_error,
-            set_ax_point(
-                window,
-                kAXPositionAttribute,
-                CGPoint::new(target.origin.x, target.origin.y),
-            ),
-        );
+    if reposition {
+        remember_first_error(first_error, set_position(window, target));
     }
-    if set_size && (set_position || first_error.is_some()) {
-        remember_first_error(
-            first_error,
-            set_ax_size(
-                window,
-                kAXSizeAttribute,
-                CGSize::new(target.size.width, target.size.height),
-            ),
-        );
+
+    // Across displays the source screen may have constrained the first size.
+    // On the same display, use the normal readback to avoid a redundant write.
+    let retry_now = resize && (first_error.is_some() || reposition && moved_across_displays);
+    if retry_now {
+        remember_first_error(first_error, set_size(window, target));
     }
+    let applied = native_window_rect(window)?;
+    if resize && reposition && !retry_now && !sizes_match(applied, target) {
+        remember_first_error(first_error, set_size(window, target));
+        return native_window_rect(window);
+    }
+    Ok(applied)
 }
 
 fn remember_first_error(first_error: &mut Option<PlatformError>, result: PlatformResult<()>) {
@@ -372,11 +347,18 @@ fn screen_id_for_native_rect(
         .map(|(id, _)| id)
 }
 
-fn native_rects_match(left: Rect, right: Rect) -> bool {
+fn positions_match(left: Rect, right: Rect) -> bool {
     coordinates_match(left.origin.x, right.origin.x)
         && coordinates_match(left.origin.y, right.origin.y)
-        && coordinates_match(left.size.width, right.size.width)
+}
+
+fn sizes_match(left: Rect, right: Rect) -> bool {
+    coordinates_match(left.size.width, right.size.width)
         && coordinates_match(left.size.height, right.size.height)
+}
+
+fn native_rects_match(left: Rect, right: Rect) -> bool {
+    positions_match(left, right) && sizes_match(left, right)
 }
 
 fn temporarily_disable_enhanced_user_interface(window: &AXUIElement) -> Option<AXUIElement> {
@@ -724,19 +706,21 @@ fn ax_size(value: CFType, name: &'static str) -> PlatformResult<CGSize> {
     }
 }
 
-fn set_ax_point(element: &AXUIElement, name: &'static str, point: CGPoint) -> PlatformResult<()> {
+fn set_position(element: &AXUIElement, target: Rect) -> PlatformResult<()> {
+    let point = CGPoint::new(target.origin.x, target.origin.y);
     set_ax_value(
         element,
-        name,
+        kAXPositionAttribute,
         kAXValueTypeCGPoint,
         (&point as *const CGPoint).cast::<c_void>(),
     )
 }
 
-fn set_ax_size(element: &AXUIElement, name: &'static str, size: CGSize) -> PlatformResult<()> {
+fn set_size(element: &AXUIElement, target: Rect) -> PlatformResult<()> {
+    let size = CGSize::new(target.size.width, target.size.height);
     set_ax_value(
         element,
-        name,
+        kAXSizeAttribute,
         kAXValueTypeCGSize,
         (&size as *const CGSize).cast::<c_void>(),
     )
