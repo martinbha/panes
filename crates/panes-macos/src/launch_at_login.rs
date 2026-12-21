@@ -69,6 +69,11 @@ mod tests {
     use super::*;
 
     #[test]
+    fn bare_test_executable_cannot_register_as_a_login_item() {
+        assert_eq!(status(), Ok(LaunchAtLoginStatus::Unavailable));
+    }
+
+    #[test]
     fn maps_every_documented_service_status() {
         assert_eq!(
             status_from_native(SMAppServiceStatus::NotRegistered),
