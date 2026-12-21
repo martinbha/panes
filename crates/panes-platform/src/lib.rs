@@ -208,6 +208,11 @@ pub trait NativePlatform {
 
     fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> PlatformResult<Rect>;
 
+    /// Commands need fresh screen geometry but may omit display names.
+    fn command_screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
+        self.screens()
+    }
+
     /// Command execution does not require a window title.
     fn command_window(&self) -> PlatformResult<Option<WindowInfo>> {
         self.front_window()

@@ -86,7 +86,7 @@ impl<P: NativePlatform> CommandExecutor<P> {
     ) -> CommandExecutionResult<CommandExecution> {
         let screens = self
             .platform
-            .screens()
+            .command_screens()
             .map_err(CommandExecutionError::Platform)?;
         if screens.is_empty() {
             return Err(CommandExecutionError::NoScreens);

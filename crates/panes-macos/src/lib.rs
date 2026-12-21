@@ -105,10 +105,11 @@ impl NativePlatform for MacOsPlatform {
     }
 
     fn screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
-        let snapshot = Rc::new(screen::desktop_snapshot()?);
-        let screens = snapshot.screens.clone();
-        self.desktop.replace(Some(snapshot));
-        Ok(screens)
+        self.read_screens(true)
+    }
+
+    fn command_screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
+        self.read_screens(false)
     }
 
     fn front_window(&self) -> PlatformResult<Option<WindowInfo>> {
@@ -203,12 +204,19 @@ impl MacOsPlatform {
         result
     }
 
+    fn read_screens(&self, include_names: bool) -> PlatformResult<Vec<ScreenInfo>> {
+        let snapshot = Rc::new(screen::desktop_snapshot(include_names)?);
+        let screens = snapshot.screens.clone();
+        self.desktop.replace(Some(snapshot));
+        Ok(screens)
+    }
+
     fn desktop_snapshot(&self) -> PlatformResult<Rc<screen::DesktopSnapshot>> {
         if let Some(snapshot) = self.desktop.borrow().clone() {
             return Ok(snapshot);
         }
 
-        let snapshot = Rc::new(screen::desktop_snapshot()?);
+        let snapshot = Rc::new(screen::desktop_snapshot(false)?);
         self.desktop.replace(Some(snapshot.clone()));
         Ok(snapshot)
     }

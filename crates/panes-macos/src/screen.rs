@@ -23,14 +23,14 @@ pub(crate) fn cursor_position_in(space: CoordinateSpace) -> PlatformResult<Point
     Ok(space.native_point_to_panes(Point::new(location.x, location.y)))
 }
 
-pub(crate) fn desktop_snapshot() -> PlatformResult<DesktopSnapshot> {
+pub(crate) fn desktop_snapshot(include_names: bool) -> PlatformResult<DesktopSnapshot> {
     // Only NSScreen enumeration requires AppKit's main thread. Never dispatch
     // synchronously from the main thread (including one-shot invocations).
     let screens = if MainThreadMarker::new().is_some() {
-        read_screens()?
+        read_screens(include_names)?
     } else {
         let mut result = Err(PlatformError::NotFound("missing display snapshot"));
-        dispatch2::DispatchQueue::main().exec_sync(|| result = read_screens());
+        dispatch2::DispatchQueue::main().exec_sync(|| result = read_screens(include_names));
         result?
     };
     // NSScreen always lists the primary display first.
@@ -51,7 +51,7 @@ fn main_thread_marker() -> PlatformResult<MainThreadMarker> {
     })
 }
 
-fn read_screens() -> PlatformResult<Vec<ScreenInfo>> {
+fn read_screens(include_names: bool) -> PlatformResult<Vec<ScreenInfo>> {
     let mtm = main_thread_marker()?;
     let screens = NSScreen::screens(mtm);
     let count = screens.count();
@@ -59,13 +59,13 @@ fn read_screens() -> PlatformResult<Vec<ScreenInfo>> {
 
     for index in 0..count {
         let screen = screens.objectAtIndex(index);
-        result.push(screen_info(&screen, index));
+        result.push(screen_info(&screen, index, include_names));
     }
 
     Ok(result)
 }
 
-fn screen_info(screen: &NSScreen, index: NSUInteger) -> ScreenInfo {
+fn screen_info(screen: &NSScreen, index: NSUInteger, include_names: bool) -> ScreenInfo {
     let frame = ns_rect_to_rect(screen.frame());
     let work_area = ns_rect_to_rect(screen.visibleFrame());
     let display_id = u64::from(screen.CGDirectDisplayID());
@@ -77,7 +77,11 @@ fn screen_info(screen: &NSScreen, index: NSUInteger) -> ScreenInfo {
 
     ScreenInfo {
         id: ScreenId(id),
-        name: screen.localizedName().to_string(),
+        name: if include_names {
+            screen.localizedName().to_string()
+        } else {
+            String::new()
+        },
         frame,
         work_area,
     }
