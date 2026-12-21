@@ -1,22 +1,20 @@
-use std::{cell::RefCell, collections::HashMap, fmt::Display, mem::size_of, sync::Once};
+use std::{cell::RefCell, fmt::Display, mem::size_of, sync::Once};
 
-use panes_core::{Command, CommandCategory, Point, Rect, WindowId};
-use panes_platform::desktop::{self, ICON_SIZE, RegisteredHotkeys, command_menu_id};
+use panes_core::{Point, Rect, WindowId};
+use panes_platform::desktop::{self, ICON_SIZE, RegisteredHotkeys};
+use panes_platform::settings::{Commands, Preference, SETTINGS_ID, Settings};
 use panes_platform::{
     CommandInvocation, HotkeyBinding, LaunchAtLoginStatus, MenuEntry, NativePlatform,
     PlatformError, PlatformResult, ScreenId, ScreenInfo, WindowInfo, align_constrained_rect,
-    startup_login_status, toggle_login_status,
+    startup_login_status, toggle_launch_at_login,
 };
 use tao::{
-    event::{Event, StartCause},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
-    menu::{
-        CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
-        accelerator::Accelerator,
-    },
+    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
 use windows::{
     Win32::{
@@ -47,8 +45,6 @@ use crate::coordinates::{frame_changes, rect_from_edges, rounded_i32};
 use panes_platform::CoordinateSpace;
 
 const QUIT_MENU_ID: &str = "panes.quit";
-const LAUNCH_AT_LOGIN_MENU_ID: &str = "panes.launch-at-login";
-
 pub struct WindowsPlatform {
     tray: Option<TrayState>,
     hotkeys: Option<RegisteredHotkeys>,
@@ -67,21 +63,11 @@ impl WindowsPlatform {
     }
 
     fn invocation_for_menu_id(&self, menu_id: &MenuId) -> Option<CommandInvocation> {
-        desktop::menu_invocation(&self.tray.as_ref()?.command_by_menu_id, menu_id.as_ref())
+        self.tray.as_ref()?.commands.invocation(menu_id.as_ref())
     }
 
     fn invocation_for_hotkey_id(&self, id: u32) -> Option<CommandInvocation> {
         self.hotkeys.as_ref()?.invocation(id)
-    }
-
-    fn set_launch_at_login_status(&self, status: LaunchAtLoginStatus) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
-        let (text, enabled, checked) = launch_at_login_menu_item_state(status);
-        tray.launch_at_login_item.set_text(text);
-        tray.launch_at_login_item.set_enabled(enabled);
-        tray.launch_at_login_item.set_checked(checked);
     }
 }
 
@@ -190,10 +176,7 @@ impl NativePlatform for WindowsPlatform {
     }
 
     fn show_tray_menu(&mut self, entries: &[MenuEntry]) -> PlatformResult<()> {
-        let status = self
-            .launch_at_login_status()
-            .unwrap_or(LaunchAtLoginStatus::Unavailable);
-        self.show_tray_menu_with_launch_status(entries, status)
+        self.create_tray(entries)
     }
 
     fn launch_at_login_status(&self) -> PlatformResult<LaunchAtLoginStatus> {
@@ -206,13 +189,8 @@ impl NativePlatform for WindowsPlatform {
 }
 
 impl WindowsPlatform {
-    fn show_tray_menu_with_launch_status(
-        &mut self,
-        entries: &[MenuEntry],
-        launch_at_login_status: LaunchAtLoginStatus,
-    ) -> PlatformResult<()> {
-        let (menu, command_by_menu_id, launch_at_login_item) =
-            build_tray_menu(entries, launch_at_login_status)?;
+    fn create_tray(&mut self, entries: &[MenuEntry]) -> PlatformResult<()> {
+        let (menu, commands) = build_tray_menu(entries)?;
         let tray_icon = TrayIconBuilder::new()
             .with_tooltip("panes")
             .with_icon(panes_icon()?)
@@ -223,8 +201,7 @@ impl WindowsPlatform {
         self.tray = Some(TrayState {
             _tray_icon: tray_icon,
             _menu: menu,
-            command_by_menu_id,
-            launch_at_login_item,
+            commands,
         });
         Ok(())
     }
@@ -261,19 +238,18 @@ impl WindowsPlatform {
     }
 }
 
-/// Runs the Windows tray and global-hotkey message loop without creating an
-/// application window. Each command is forwarded to `handle_command`, with
+/// Runs the Windows tray and opens Settings on demand. Each command is forwarded to `handle_command`, with
 /// consecutive queued hotkeys coalesced into one native frame update.
 pub fn run_keyboard_menu_app_with_handler<F, G>(
-    menu_entries: Vec<MenuEntry>,
+    mut menu_entries: Vec<MenuEntry>,
     hotkey_bindings: Vec<HotkeyBinding>,
     launch_at_login: Option<bool>,
     mut handle_command: F,
-    mut persist_launch_at_login: G,
+    mut persist: G,
 ) -> !
 where
     F: FnMut(CommandInvocation, usize) + 'static,
-    G: FnMut(bool) -> Result<(), String> + 'static,
+    G: FnMut(Preference) -> Result<(), String> + 'static,
 {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -287,14 +263,16 @@ where
     });
 
     let mut platform = WindowsPlatform::new();
-    event_loop.run(move |event, _, control_flow| {
+    let settings_proxy = event_loop.create_proxy();
+    let mut settings: Option<Settings> = None;
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let launch_status = startup_login_status(&platform, launch_at_login);
+                let _ = startup_login_status(&platform, launch_at_login);
                 if let Err(error) = platform
-                    .show_tray_menu_with_launch_status(&menu_entries, launch_status)
+                    .show_tray_menu(&menu_entries)
                     .and_then(|()| platform.register_hotkeys(&hotkey_bindings))
                 {
                     eprintln!("panes failed to start the Windows input runtime: {error:?}");
@@ -307,16 +285,59 @@ where
                     return;
                 }
 
-                if event.id() == LAUNCH_AT_LOGIN_MENU_ID {
-                    platform.set_launch_at_login_status(toggle_login_status(
-                        &platform,
-                        &mut persist_launch_at_login,
-                    ));
+                if event.id() == SETTINGS_ID {
+                    let proxy = settings_proxy.clone();
+                    if let Err(error) = Settings::open(&mut settings, target, move |message| {
+                        let _ = proxy.send_event(UserEvent::Settings(message));
+                    }) {
+                        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+                        use windows::core::{HSTRING, w};
+                        let details = HSTRING::from(format!("Could not open Settings. Check that Microsoft Edge WebView2 Runtime is installed.\n\n{error}"));
+                        // SAFETY: Both strings live through this synchronous dialog.
+                        unsafe { MessageBoxW(None, &details, w!("Panes Settings"), MB_ICONERROR); }
+
+                    }
                     return;
                 }
 
                 if let Some(invocation) = platform.invocation_for_menu_id(event.id()) {
                     handle_command(invocation, 1);
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                settings = None;
+            }
+            Event::UserEvent(UserEvent::Settings(message)) => {
+                let Some(page) = settings.as_mut() else {
+                    return;
+                };
+                let result = match message.as_str() {
+                    "login" => toggle_launch_at_login(&platform, &mut |enabled| {
+                        persist(Preference::Login(enabled))
+                    })
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                    _ => page.edit(
+                        &message,
+                        &mut menu_entries,
+                        platform.hotkeys.as_mut().unwrap(),
+                        &platform.tray.as_ref().unwrap().commands,
+                        &mut persist,
+                    ),
+                };
+                if message != "record" && message != "stop" {
+                    page.render(
+                        &menu_entries,
+                        platform.hotkeys.as_ref().unwrap(),
+                        platform
+                            .launch_at_login_status()
+                            .unwrap_or(LaunchAtLoginStatus::Unavailable),
+                        None,
+                        result.err(),
+                    );
                 }
             }
             Event::UserEvent(UserEvent::HotkeysReady) => {
@@ -326,7 +347,12 @@ where
                     .unwrap_or_default();
                 for (id, repeats) in runs {
                     if let Some(invocation) = platform.invocation_for_hotkey_id(id) {
-                        handle_command(invocation, repeats);
+                        if !settings
+                            .as_ref()
+                            .is_some_and(|page| page.capture(invocation.command))
+                        {
+                            handle_command(invocation, repeats);
+                        }
                     }
                 }
             }
@@ -338,90 +364,24 @@ where
 struct TrayState {
     _tray_icon: TrayIcon,
     _menu: Menu,
-    command_by_menu_id: HashMap<String, Command>,
-    launch_at_login_item: CheckMenuItem,
+    commands: Commands,
 }
 
 #[derive(Debug)]
 enum UserEvent {
     Menu(MenuEvent),
     HotkeysReady,
+    Settings(String),
 }
 
-fn build_tray_menu(
-    entries: &[MenuEntry],
-    launch_at_login_status: LaunchAtLoginStatus,
-) -> PlatformResult<(Menu, HashMap<String, Command>, CheckMenuItem)> {
-    let menu = Menu::new();
-    let mut command_by_menu_id = HashMap::with_capacity(entries.len());
-
-    let (launch_text, launch_enabled, launch_checked) =
-        launch_at_login_menu_item_state(launch_at_login_status);
-    let launch_at_login_item = CheckMenuItem::with_id(
-        LAUNCH_AT_LOGIN_MENU_ID,
-        launch_text,
-        launch_enabled,
-        launch_checked,
-        None,
-    );
-    menu.append(&launch_at_login_item)
-        .map_err(|error| native_error("failed to append launch-at-login menu item", error))?;
+fn build_tray_menu(entries: &[MenuEntry]) -> PlatformResult<(Menu, Commands)> {
+    let (menu, commands) = Commands::build(entries)?;
     menu.append(&PredefinedMenuItem::separator())
-        .map_err(|error| native_error("failed to append menu separator", error))?;
-
-    for category in CommandCategory::ALL {
-        let submenu = Submenu::new(category.label(), true);
-        let mut has_items = false;
-
-        for entry in entries
-            .iter()
-            .filter(|entry| entry.command.category() == *category)
-        {
-            let menu_id = command_menu_id(entry.command);
-            let accelerator = entry
-                .accelerator
-                .as_deref()
-                .and_then(|accelerator| accelerator.parse::<Accelerator>().ok());
-            let item = MenuItem::with_id(menu_id.clone(), &entry.label, true, accelerator);
-            submenu.append(&item).map_err(|error| {
-                native_error(
-                    format!("failed to append {} menu item", entry.command.label()),
-                    error,
-                )
-            })?;
-            command_by_menu_id.insert(menu_id, entry.command);
-            has_items = true;
-        }
-
-        if has_items {
-            menu.append(&submenu).map_err(|error| {
-                native_error(
-                    format!("failed to append {} submenu", category.label()),
-                    error,
-                )
-            })?;
-        }
-    }
-
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|error| native_error("failed to append menu separator", error))?;
+        .map_err(|e| native_error("failed to add separator", e))?;
     menu.append(&MenuItem::with_id(QUIT_MENU_ID, "Quit Panes", true, None))
         .map_err(|error| native_error("failed to append quit menu item", error))?;
 
-    Ok((menu, command_by_menu_id, launch_at_login_item))
-}
-
-fn launch_at_login_menu_item_state(status: LaunchAtLoginStatus) -> (&'static str, bool, bool) {
-    match status {
-        LaunchAtLoginStatus::Disabled | LaunchAtLoginStatus::Stale => {
-            ("Launch at Login", true, false)
-        }
-        LaunchAtLoginStatus::Enabled => ("Launch at Login", true, true),
-        LaunchAtLoginStatus::RequiresApproval => {
-            ("Launch at Login (Approval Required)", true, true)
-        }
-        LaunchAtLoginStatus::Unavailable => ("Launch at Login (Unavailable)", false, false),
-    }
+    Ok((menu, commands))
 }
 
 fn panes_icon() -> PlatformResult<Icon> {
@@ -749,26 +709,6 @@ fn enable_per_monitor_dpi_awareness() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn launch_at_login_menu_item_reflects_native_status() {
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Disabled),
-            ("Launch at Login", true, false)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Enabled),
-            ("Launch at Login", true, true)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Stale),
-            ("Launch at Login", true, false)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Unavailable),
-            ("Launch at Login (Unavailable)", false, false)
-        );
-    }
 
     #[test]
     fn process_generation_uses_the_current_process_creation_time() {

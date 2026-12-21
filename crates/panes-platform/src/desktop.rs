@@ -113,13 +113,6 @@ impl RegisteredHotkeys {
     }
 }
 
-pub fn menu_invocation(commands: &HashMap<String, Command>, id: &str) -> Option<CommandInvocation> {
-    commands.get(id).map(|&command| CommandInvocation {
-        command,
-        source: CommandSource::Menu,
-    })
-}
-
 pub fn listen(wake: impl Fn() + Send + Sync + 'static) -> Arc<Mutex<PendingHotkeys>> {
     let pending_hotkeys = Arc::new(Mutex::new(PendingHotkeys::default()));
     let hotkey_queue = Arc::clone(&pending_hotkeys);
