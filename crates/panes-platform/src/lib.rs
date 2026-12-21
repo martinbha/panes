@@ -325,10 +325,16 @@ pub enum LaunchAtLoginUpdateError {
 impl std::fmt::Display for LaunchAtLoginUpdateError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Platform(error) => write!(formatter, "platform update failed: {error:?}"),
-            Self::StateMismatch { desired, actual } => write!(
+            Self::Platform(PlatformError::Native(message)) => formatter.write_str(message),
+            Self::Platform(
+                PlatformError::Unsupported(message)
+                | PlatformError::NotFound(message)
+                | PlatformError::PermissionDenied(message),
+            ) => formatter.write_str(message),
+            Self::StateMismatch { desired, .. } => write!(
                 formatter,
-                "platform reported {actual:?} after launch at login was set to {desired}"
+                "Could not confirm that launch at login is {}. Check your system settings.",
+                if *desired { "on" } else { "off" }
             ),
             Self::Persist {
                 message,

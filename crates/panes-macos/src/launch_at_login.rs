@@ -45,8 +45,9 @@ pub(crate) fn set_enabled(enabled: bool) -> PlatformResult<()> {
     };
     result.map_err(|error| {
         PlatformError::Native(format!(
-            "failed to {} macOS launch at login: {error}",
-            if enabled { "enable" } else { "disable" }
+            "macOS could not turn {} launch at login. {} Check Login Items in System Settings.",
+            if enabled { "on" } else { "off" },
+            error.localizedDescription()
         ))
     })
 }
