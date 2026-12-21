@@ -32,12 +32,11 @@ use windows::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
             },
             WindowsAndMessaging::{
-                GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
-                GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-                GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-                IsZoomed, MONITORINFOF_PRIMARY, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+                GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowInfo,
+                GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+                IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, SW_RESTORE,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                SetWindowPos, ShowWindow, WINDOWINFO, WS_CHILD, WS_EX_TOOLWINDOW, WS_THICKFRAME,
             },
         },
     },
@@ -129,15 +128,9 @@ impl NativePlatform for WindowsPlatform {
         let space = self.coordinate_space()?;
         let result = (|| {
             let window = window_from_id(window_id)?;
-            // SAFETY: `window` was reconstructed from an opaque HWND and is checked before use.
-            if !unsafe { IsWindow(Some(window)).as_bool() } {
-                return Err(PlatformError::NotFound("Windows window no longer exists"));
-            }
-            if is_shell_or_tool_window(window) {
-                return Err(PlatformError::Unsupported(
-                    "Windows desktop, shell, child, and tool windows cannot be moved",
-                ));
-            }
+            let mut info = candidate_window(window)?.ok_or(PlatformError::Unsupported(
+                "Windows desktop, shell, child, and tool windows cannot be moved",
+            ))?;
             if !unsafe { IsWindowVisible(window).as_bool() } {
                 return Err(PlatformError::Unsupported(
                     "hidden Windows windows cannot be moved",
@@ -156,11 +149,12 @@ impl NativePlatform for WindowsPlatform {
                 // ShowWindow's return value reports the prior visibility
                 // state, not success.
                 let _ = unsafe { ShowWindow(window, SW_RESTORE) };
+                info = native_window_info(window)?;
             }
 
-            let before = rect_from_win32(native_window_bounds(window)?);
+            let before = rect_from_win32(info.rcWindow);
             let current = space.native_rect_to_panes(before);
-            let is_resizable = window_style(window) & WS_THICKFRAME == WS_THICKFRAME;
+            let is_resizable = info.dwStyle.contains(WS_THICKFRAME);
             let target = if is_resizable {
                 rect
             } else {
@@ -240,11 +234,16 @@ impl WindowsPlatform {
     fn read_foreground(&self, include_title: bool) -> PlatformResult<Option<WindowInfo>> {
         // SAFETY: this reads the system foreground window without dereferencing application memory.
         let window = unsafe { GetForegroundWindow() };
-        if window.0.is_null() || is_shell_or_tool_window(window) {
+        let Some(info) = candidate_window(window)? else {
             return Ok(None);
-        }
+        };
 
-        window_info(window, self.coordinate_space()?, include_title).map(Some)
+        Ok(Some(window_info(
+            window,
+            &info,
+            self.coordinate_space()?,
+            include_title,
+        )))
     }
 
     fn coordinate_space(&self) -> PlatformResult<CoordinateSpace> {
@@ -600,16 +599,16 @@ fn native_screen_info(monitor: HMONITOR) -> PlatformResult<NativeScreenInfo> {
 
 fn window_info(
     window: HWND,
+    info: &WINDOWINFO,
     space: CoordinateSpace,
     include_title: bool,
-) -> PlatformResult<WindowInfo> {
-    let style = window_style(window);
+) -> WindowInfo {
     let mut process_id = 0;
     // SAFETY: `window` is returned by GetForegroundWindow and `process_id` is writable storage.
     unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
 
-    let bounds = native_window_bounds(window)?;
-    Ok(WindowInfo {
+    let bounds = info.rcWindow;
+    WindowInfo {
         id: WindowId(window.0 as usize as u64),
         app_id: format!("pid:{process_id}"),
         app_generation: process_generation(process_id),
@@ -619,13 +618,13 @@ fn window_info(
             String::new()
         },
         rect: space.native_rect_to_panes(rect_from_win32(bounds)),
-        is_resizable: style & WS_THICKFRAME == WS_THICKFRAME,
+        is_resizable: info.dwStyle.contains(WS_THICKFRAME),
         // The runtime turns these states into clear unsupported-window errors rather than trying
         // to move a window the operating system or application has made unavailable.
         is_minimized: unsafe { IsIconic(window).as_bool() },
         is_hidden: !unsafe { IsWindowVisible(window).as_bool() },
         is_fullscreen: is_fullscreen_window(window, bounds),
-    })
+    }
 }
 
 fn process_generation(process_id: u32) -> u64 {
@@ -677,26 +676,43 @@ fn is_fullscreen_window(window: HWND, window_rect: RECT) -> bool {
         && window_rect.bottom == monitor_info.rcMonitor.bottom
 }
 
-fn is_shell_or_tool_window(window: HWND) -> bool {
-    // SAFETY: these are system-owned HWND comparisons and style lookups for a foreground handle.
-    unsafe {
-        window == GetDesktopWindow()
-            || window == GetShellWindow()
-            || window_style(window) & WS_CHILD == WS_CHILD
-            || window_ex_style(window) & WS_EX_TOOLWINDOW == WS_EX_TOOLWINDOW
+// Read fresh bounds and both style words together, including when
+// revalidating the handle immediately before a move.
+fn candidate_window(window: HWND) -> PlatformResult<Option<WINDOWINFO>> {
+    // SAFETY: compare opaque handles without accessing window memory.
+    if window.0.is_null() || unsafe { window == GetDesktopWindow() || window == GetShellWindow() } {
+        return Ok(None);
     }
+    let info = native_window_info(window)?;
+    if info.dwStyle.contains(WS_CHILD) || info.dwExStyle.contains(WS_EX_TOOLWINDOW) {
+        return Ok(None);
+    }
+    Ok(Some(info))
+}
+
+fn native_window_info(window: HWND) -> PlatformResult<WINDOWINFO> {
+    let mut info = WINDOWINFO {
+        cbSize: size_of::<WINDOWINFO>() as u32,
+        ..WINDOWINFO::default()
+    };
+    // SAFETY: the buffer has the required cbSize and is writable for this call.
+    unsafe { GetWindowInfo(window, &mut info) }.map_err(|error| {
+        // SAFETY: IsWindow accepts a potentially stale handle.
+        if unsafe { IsWindow(Some(window)).as_bool() } {
+            native_error("failed to read Windows window information", error)
+        } else {
+            PlatformError::NotFound("Windows window no longer exists")
+        }
+    })?;
+    Ok(info)
 }
 
 fn window_rect(window: HWND, space: CoordinateSpace) -> PlatformResult<Rect> {
-    Ok(space.native_rect_to_panes(rect_from_win32(native_window_bounds(window)?)))
-}
-
-fn native_window_bounds(window: HWND) -> PlatformResult<RECT> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is valid writable storage and the caller supplies a valid HWND.
     unsafe { GetWindowRect(window, &mut rect) }
         .map_err(|error| native_error("failed to read Windows window rectangle", error))?;
-    Ok(rect)
+    Ok(space.native_rect_to_panes(rect_from_win32(rect)))
 }
 
 fn window_title(window: HWND) -> String {
@@ -706,16 +722,6 @@ fn window_title(window: HWND) -> String {
     // SAFETY: `buffer` has enough writable UTF-16 code units including a terminator.
     let copied = unsafe { GetWindowTextW(window, &mut buffer) }.max(0) as usize;
     String::from_utf16_lossy(&buffer[..copied.min(length)])
-}
-
-fn window_style(window: HWND) -> WINDOW_STYLE {
-    // SAFETY: this reads the documented style word for an HWND obtained from Windows.
-    WINDOW_STYLE(unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32)
-}
-
-fn window_ex_style(window: HWND) -> WINDOW_EX_STYLE {
-    // SAFETY: this reads the documented extended style word for an HWND obtained from Windows.
-    WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32)
 }
 
 fn rect_from_win32(rect: RECT) -> Rect {
@@ -730,9 +736,7 @@ fn native_rect(rect: Rect) -> PlatformResult<(i32, i32, i32, i32)> {
         rect.size.height,
     ];
     let [Some(x), Some(y), Some(width), Some(height)] = values.map(rounded_i32) else {
-        return Err(PlatformError::Native(
-            "Windows window rectangle is outside the native coordinate range".to_owned(),
-        ));
+        return Err(native_coordinate_overflow());
     };
 
     if width <= 0 || height <= 0 {
@@ -745,6 +749,9 @@ fn native_rect(rect: Rect) -> PlatformResult<(i32, i32, i32, i32)> {
 }
 
 fn window_from_id(id: WindowId) -> PlatformResult<HWND> {
+    if id.0 == 0 {
+        return Err(PlatformError::NotFound("Windows window no longer exists"));
+    }
     let raw = usize::try_from(id.0).map_err(|_| {
         PlatformError::NotFound("Windows window identifier is not valid on this architecture")
     })?;
