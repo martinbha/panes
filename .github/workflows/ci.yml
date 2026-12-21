@@ -1,6 +1,7 @@
 name: CI
 
 on:
+  workflow_call:
   pull_request:
   push:
     branches:
@@ -27,8 +28,13 @@ jobs:
         include:
           - name: macOS 15 arm64
             os: macos-15
+            arch: arm64
+          - name: macOS 15 Intel
+            os: macos-15-intel
+            arch: x86_64
           - name: Windows 2025 x86_64
             os: windows-2025
+            arch: x86_64
 
     steps:
       - name: Check out repository
@@ -55,35 +61,46 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Check workspace
-        run: cargo check --workspace --all-targets
+        run: cargo check --locked --workspace --all-targets
 
       - name: Lint workspace
-        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 
       - name: Test workspace
-        run: cargo test --workspace --all-targets
+        run: cargo test --locked --workspace --all-targets
 
-      - name: Package macOS app
+      - name: Set up Python for the disk image
         if: runner.os == 'macOS'
-        run: scripts/package-macos.sh
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.12'
 
-      - name: Package Windows executable
+      - name: Build and verify the macOS installer
+        if: runner.os == 'macOS'
+        run: |
+          python -m pip install --require-hashes --only-binary :all: -r scripts/dmg-requirements.txt
+          scripts/installer-macos.sh ${{ matrix.arch }}
+          scripts/test-macos-installer.sh dist/*.dmg ${{ matrix.arch }}
+
+      - name: Build and test the Windows installer
         if: runner.os == 'Windows'
         shell: pwsh
-        run: scripts/package-windows.ps1
+        run: |
+          scripts/package-windows.ps1 -Installer
+          scripts/test-windows-installer.ps1 -Installer (Get-Item dist/*-setup.exe).FullName
 
-      - name: Upload macOS package
-        if: runner.os == 'macOS'
+      - name: Upload installer
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           archive: false
           if-no-files-found: error
-          path: dist/panes-v*-macos-arm64.zip
+          path: |
+            dist/Panes-v*.dmg
+            dist/Panes-v*-setup.exe
 
-      - name: Upload Windows package
-        if: runner.os == 'Windows'
+      - name: Upload portable ZIP
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           archive: false
           if-no-files-found: error
-          path: dist/panes-v*-windows-x86_64.zip
+          path: dist/panes-v*.zip
