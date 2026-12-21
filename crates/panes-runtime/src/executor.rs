@@ -18,7 +18,7 @@ pub struct CommandExecutor<P> {
     history: WindowHistory,
     window_identities: HashMap<WindowId, WindowIdentity>,
     recent_windows: RecentWindows,
-    screen_configuration: Option<Vec<ScreenGeometry>>,
+    screens: Vec<ScreenInfo>,
 }
 
 impl<P> CommandExecutor<P> {
@@ -30,7 +30,7 @@ impl<P> CommandExecutor<P> {
             history: WindowHistory::default(),
             window_identities: HashMap::new(),
             recent_windows: RecentWindows::default(),
-            screen_configuration: None,
+            screens: Vec::new(),
         }
     }
 
@@ -108,14 +108,14 @@ impl<P: NativePlatform> CommandExecutor<P> {
             .ok_or(CommandExecutionError::NoFocusedWindow)?;
         validate_window(&window)?;
 
-        self.refresh_history_context(&window, &screens);
+        self.refresh_history_context(&window, screens);
 
-        let mut screen = self.current_screen(&window, &screens)?;
+        let mut screen = self.current_screen(&window)?;
         let mut resulting_command = invocation.command;
         let matching_record = self
             .history
             .last_command(window.id)
-            .filter(|record| rects_match(record.rect, window.rect));
+            .filter(|record| rects_match(record.rect, window.rect, 1.0));
         let requested_rect = if invocation.command == Command::Restore {
             let restore_rect = self.history.restore_rect(window.id).ok_or(
                 CommandExecutionError::NoRestoreRect {
@@ -128,7 +128,8 @@ impl<P: NativePlatform> CommandExecutor<P> {
                     window_id: window.id,
                 });
             }
-            if let Some(restore_screen) = screen_with_largest_window_overlap(restore_rect, &screens)
+            if let Some(restore_screen) =
+                screen_with_largest_window_overlap(restore_rect, &self.screens)
             {
                 screen = restore_screen;
             }
@@ -144,7 +145,7 @@ impl<P: NativePlatform> CommandExecutor<P> {
             if let Some(entry_edge) = destination_edge_command(command) {
                 let first_crossing = if continuing.is_some() { 0 } else { 1 };
                 for press in (first_crossing..repeats).step_by(2) {
-                    let Some(next) = next_screen(screen, &screens, command) else {
+                    let Some(next) = next_screen(screen, &self.screens, command) else {
                         break;
                     };
                     screen = next;
@@ -182,6 +183,7 @@ impl<P: NativePlatform> CommandExecutor<P> {
             fit_rect_to_work_area(rect, screen.work_area)
         };
 
+        let screen_id = screen.id;
         let applied_rect = match self.platform.apply_command_rect(&window, requested_rect) {
             Ok(rect) => rect,
             Err(error) => {
@@ -194,13 +196,12 @@ impl<P: NativePlatform> CommandExecutor<P> {
 
         if invocation.command == Command::Restore {
             self.forget_window(window.id);
-        } else if matching_record.is_none() || self.history.restore_rect(window.id).is_none() {
-            // A manual move starts a new sequence only after the new frame succeeds.
-            self.history.clear_window(window.id);
-            self.history.set_restore_rect(window.id, window.rect);
-        }
-
-        if invocation.command != Command::Restore {
+        } else {
+            if matching_record.is_none() || self.history.restore_rect(window.id).is_none() {
+                // Start a new sequence after a manual move only if the frame succeeded.
+                self.history.clear_window(window.id);
+                self.history.set_restore_rect(window.id, window.rect);
+            }
             self.history.record_applied_command(
                 window.id,
                 resulting_command,
@@ -212,19 +213,15 @@ impl<P: NativePlatform> CommandExecutor<P> {
         Ok(CommandExecution {
             invocation,
             window_id: window.id,
-            screen_id: screen.id,
+            screen_id,
             previous_rect: window.rect,
             requested_rect,
             applied_rect,
         })
     }
 
-    fn current_screen<'a>(
-        &self,
-        window: &WindowInfo,
-        screens: &'a [ScreenInfo],
-    ) -> CommandExecutionResult<&'a ScreenInfo> {
-        if let Some(screen) = screen_with_largest_window_overlap(window.rect, screens) {
+    fn current_screen(&self, window: &WindowInfo) -> CommandExecutionResult<&ScreenInfo> {
+        if let Some(screen) = screen_with_largest_window_overlap(window.rect, &self.screens) {
             return Ok(screen);
         }
 
@@ -233,32 +230,30 @@ impl<P: NativePlatform> CommandExecutor<P> {
             .cursor_position()
             .map_err(CommandExecutionError::Platform)?;
 
-        screen_containing_point(cursor, screens).ok_or(CommandExecutionError::NoTargetScreen {
-            window_id: window.id,
-        })
+        screen_containing_point(cursor, &self.screens).ok_or(
+            CommandExecutionError::NoTargetScreen {
+                window_id: window.id,
+            },
+        )
     }
 
-    fn refresh_history_context(&mut self, window: &WindowInfo, screens: &[ScreenInfo]) {
-        let identity = WindowIdentity::from(window);
-        if self
+    fn refresh_history_context(&mut self, window: &WindowInfo, screens: Vec<ScreenInfo>) {
+        let identity = self
             .window_identities
-            .get(&window.id)
-            .is_some_and(|previous| *previous != identity)
-        {
+            .entry(window.id)
+            .or_insert_with(|| WindowIdentity::from(window));
+        if identity.app_generation != window.app_generation || identity.app_id != window.app_id {
             self.history.clear_window(window.id);
+            *identity = WindowIdentity::from(window);
         }
-        self.window_identities.insert(window.id, identity);
         self.touch_window(window.id);
 
-        let configuration = screen_configuration(screens);
-        if self
-            .screen_configuration
-            .as_ref()
-            .is_some_and(|previous| !screen_configurations_match(previous, &configuration))
-        {
+        // Keep the platform's latest snapshot for comparison on the next press.
+        // Always lay out against the newly enumerated displays.
+        if !self.screens.is_empty() && !screen_configurations_match(&self.screens, &screens) {
             self.history.clear();
         }
-        self.screen_configuration = Some(configuration);
+        self.screens = screens;
     }
 
     fn touch_window(&mut self, window_id: WindowId) {
@@ -290,13 +285,6 @@ impl From<&WindowInfo> for WindowIdentity {
             app_generation: window.app_generation,
         }
     }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ScreenGeometry {
-    id: ScreenId,
-    frame: Rect,
-    work_area: Rect,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -434,35 +422,20 @@ fn fit_rect_to_work_area(rect: Rect, work_area: Rect) -> Rect {
     Rect::new(x, y, width, height)
 }
 
-fn screen_configuration(screens: &[ScreenInfo]) -> Vec<ScreenGeometry> {
-    let mut configuration: Vec<_> = screens
-        .iter()
-        .map(|screen| ScreenGeometry {
-            id: screen.id,
-            frame: screen.frame,
-            work_area: screen.work_area,
+fn screen_configurations_match(previous: &[ScreenInfo], current: &[ScreenInfo]) -> bool {
+    previous.len() == current.len()
+        && current.iter().zip(previous).all(|(screen, old)| {
+            // Enumeration order usually stays the same, but may change on wake.
+            let old = if old.id == screen.id {
+                old
+            } else if let Some(found) = previous.iter().find(|s| s.id == screen.id) {
+                found
+            } else {
+                return false;
+            };
+            rects_match(old.frame, screen.frame, 0.1)
+                && rects_match(old.work_area, screen.work_area, 0.1)
         })
-        .collect();
-    configuration.sort_by_key(|screen| screen.id.0);
-    configuration
-}
-
-fn screen_configurations_match(left: &[ScreenGeometry], right: &[ScreenGeometry]) -> bool {
-    left.len() == right.len()
-        && left.iter().zip(right).all(|(left, right)| {
-            left.id == right.id
-                && geometry_rects_match(left.frame, right.frame)
-                && geometry_rects_match(left.work_area, right.work_area)
-        })
-}
-
-fn geometry_rects_match(left: Rect, right: Rect) -> bool {
-    const TOLERANCE: f64 = 0.1;
-
-    (left.origin.x - right.origin.x).abs() <= TOLERANCE
-        && (left.origin.y - right.origin.y).abs() <= TOLERANCE
-        && (left.size.width - right.size.width).abs() <= TOLERANCE
-        && (left.size.height - right.size.height).abs() <= TOLERANCE
 }
 
 fn rect_contains_with_tolerance(container: Rect, candidate: Rect) -> bool {
@@ -486,13 +459,11 @@ fn destination_edge_command(command: Command) -> Option<Command> {
     })
 }
 
-fn rects_match(left: Rect, right: Rect) -> bool {
-    const TOLERANCE: f64 = 1.0;
-
-    (left.origin.x - right.origin.x).abs() <= TOLERANCE
-        && (left.origin.y - right.origin.y).abs() <= TOLERANCE
-        && (left.size.width - right.size.width).abs() <= TOLERANCE
-        && (left.size.height - right.size.height).abs() <= TOLERANCE
+fn rects_match(left: Rect, right: Rect, tolerance: f64) -> bool {
+    (left.origin.x - right.origin.x).abs() <= tolerance
+        && (left.origin.y - right.origin.y).abs() <= tolerance
+        && (left.size.width - right.size.width).abs() <= tolerance
+        && (left.size.height - right.size.height).abs() <= tolerance
 }
 
 fn adjacent_screen<'a>(
