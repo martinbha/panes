@@ -16,8 +16,9 @@ use accessibility_sys::{
     AXError, AXUIElementGetPid, AXUIElementSetAttributeValue, AXValueCreate, AXValueGetType,
     AXValueGetTypeID, AXValueGetValue, AXValueRef, error_string, kAXErrorAPIDisabled,
     kAXErrorAttributeUnsupported, kAXErrorNoValue, kAXFloatingWindowSubrole,
-    kAXFocusedApplicationAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXSystemDialogSubrole,
-    kAXSystemFloatingWindowSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole, pid_t,
+    kAXFocusedApplicationAttribute, kAXMinimizedAttribute, kAXPositionAttribute, kAXRoleAttribute,
+    kAXSizeAttribute, kAXSubroleAttribute, kAXSystemDialogSubrole, kAXSystemFloatingWindowSubrole,
+    kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole, pid_t,
 };
 use core_foundation::{
     array::CFArray,
@@ -105,14 +106,23 @@ pub(crate) fn front_window_in(
         return Ok(None);
     };
     let _ = application.set_messaging_timeout(1.0);
-    let Some(window) = focused_or_first_window(&application)? else {
+    let read = |window| window_info(cache, window, space, include_title);
+    if let Some(window) = optional_attribute(&application, &AXAttribute::focused_window())? {
+        if let Some(info) = read(window)? {
+            return Ok(Some(info));
+        }
+    }
+
+    // Some Chromium PWAs and system windows only expose the application list.
+    let Some(windows) = optional_attribute(&application, &AXAttribute::windows())? else {
         return Ok(None);
     };
-
-    let info = window_info(&window, space, cache.id_for(&window), include_title)?;
-    cache.remember(info.id, window);
-
-    Ok(Some(info))
+    for window in &windows {
+        if let Some(info) = read(window.clone())? {
+            return Ok(Some(info));
+        }
+    }
+    Ok(None)
 }
 
 // Never exit halfway through a temporary change to another application's
@@ -442,42 +452,6 @@ fn frontmost_application() -> Option<AXUIElement> {
     Some(AXUIElement::application(front.processIdentifier()))
 }
 
-fn focused_or_first_window(application: &AXUIElement) -> PlatformResult<Option<AXUIElement>> {
-    match application.attribute(&AXAttribute::focused_window()) {
-        Ok(window) if is_window(&window)? => return Ok(Some(window)),
-        // Some Chromium PWAs and system windows do not expose a focused AX
-        // window reliably. Their application window list is still usable.
-        Ok(_) => {}
-        Err(error) if optional_accessibility_error(&error) => {}
-        Err(error) => {
-            return Err(map_accessibility_error(
-                "failed to read focused macOS window",
-                error,
-            ));
-        }
-    }
-
-    let windows = match application.attribute(&AXAttribute::windows()) {
-        Ok(windows) => windows,
-        Err(error) if optional_accessibility_error(&error) => return Ok(None),
-        Err(error) => {
-            return Err(map_accessibility_error(
-                "failed to read macOS application windows",
-                error,
-            ));
-        }
-    };
-
-    for window in &windows {
-        let window = window.clone();
-        if is_window(&window)? {
-            return Ok(Some(window));
-        }
-    }
-
-    Ok(None)
-}
-
 fn ensure_accessibility_permission() -> PlatformResult<()> {
     if accessibility_authorization::is_trusted() {
         Ok(())
@@ -487,21 +461,56 @@ fn ensure_accessibility_permission() -> PlatformResult<()> {
 }
 
 fn window_info(
-    window: &AXUIElement,
+    cache: &WindowCache,
+    window: AXUIElement,
     space: CoordinateSpace,
-    id: WindowId,
     include_title: bool,
-) -> PlatformResult<WindowInfo> {
-    let pid = element_pid(window)?;
+) -> PlatformResult<Option<WindowInfo>> {
+    let attributes = read_attributes(
+        &window,
+        [
+            kAXRoleAttribute,
+            kAXSubroleAttribute,
+            kAXPositionAttribute,
+            kAXSizeAttribute,
+            kAXMinimizedAttribute,
+            AX_FULL_SCREEN_ATTRIBUTE,
+        ],
+    )
+    .map(WindowAttributes::decode)
+    .unwrap_or_default();
+
+    // A missing or malformed batch entry only needs its own fallback.
+    let role = match attributes.role {
+        Some(role) => Some(role),
+        None => optional_attribute(&window, &AXAttribute::role())?,
+    };
+    if !role.is_some_and(|role| role == kAXWindowRole) {
+        return Ok(None);
+    }
+    let subrole = match attributes.subrole {
+        Some(subrole) => Some(subrole),
+        None => optional_attribute(&window, &AXAttribute::subrole())?,
+    };
+    if subrole.is_some_and(|role| !allowed_subrole(&std::borrow::Cow::from(&role))) {
+        return Ok(None);
+    }
+
+    let pid = element_pid(&window)?;
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
     let title = if include_title {
-        optional_cf_string(window, &AXAttribute::title())?.unwrap_or_default()
+        optional_attribute(&window, &AXAttribute::title())?
+            .map(|value| value.to_string())
+            .unwrap_or_default()
     } else {
         String::new()
     };
-
-    Ok(WindowInfo {
-        id,
+    let rect = match attributes.rect {
+        Some(rect) => rect,
+        None => native_window_rect(&window)?,
+    };
+    let info = WindowInfo {
+        id: cache.id_for(&window),
         app_id: app
             .as_ref()
             .and_then(|app| app.bundleIdentifier())
@@ -509,13 +518,41 @@ fn window_info(
             .unwrap_or_else(|| format!("pid:{pid}")),
         app_generation: process_generation(pid),
         title,
-        rect: window_rect(window, space)?,
-        is_resizable: is_size_settable(window),
-        is_minimized: optional_cf_boolean(window, &AXAttribute::minimized())?.unwrap_or(false),
+        rect: space.native_rect_to_panes(rect),
+        is_resizable: is_size_settable(&window),
+        is_minimized: match attributes.minimized {
+            Some(value) => value,
+            None => optional_attribute(&window, &AXAttribute::minimized())?.is_some_and(bool::from),
+        },
         is_hidden: app.as_ref().is_some_and(|app| app.isHidden()),
-        is_fullscreen: optional_custom_cf_boolean(window, AX_FULL_SCREEN_ATTRIBUTE)?
-            .unwrap_or(false),
-    })
+        is_fullscreen: match attributes.fullscreen {
+            Some(value) => value,
+            None => optional_custom_cf_boolean(&window, AX_FULL_SCREEN_ATTRIBUTE)?.unwrap_or(false),
+        },
+    };
+    cache.remember(info.id, window);
+    Ok(Some(info))
+}
+
+#[derive(Default)]
+struct WindowAttributes {
+    role: Option<CFString>,
+    subrole: Option<CFString>,
+    rect: Option<Rect>,
+    minimized: Option<bool>,
+    fullscreen: Option<bool>,
+}
+
+impl WindowAttributes {
+    fn decode([role, subrole, position, size, minimized, fullscreen]: [CFType; 6]) -> Self {
+        Self {
+            role: role.downcast_into(),
+            subrole: subrole.downcast_into(),
+            rect: decode_rect(position, size).ok(),
+            minimized: minimized.downcast_into::<CFBoolean>().map(bool::from),
+            fullscreen: fullscreen.downcast_into::<CFBoolean>().map(bool::from),
+        }
+    }
 }
 
 fn process_generation(pid: pid_t) -> u64 {
@@ -546,7 +583,10 @@ fn process_generation(pid: pid_t) -> u64 {
 
 // Read related attributes in one round trip. Fall back to individual reads
 // for apps that reject a batch or return per-attribute errors.
-fn attribute_pair(window: &AXUIElement, names: [&'static str; 2]) -> Option<(CFType, CFType)> {
+fn read_attributes<const N: usize>(
+    window: &AXUIElement,
+    names: [&'static str; N],
+) -> Option<[CFType; N]> {
     let keys = CFArray::from_CFTypes(&names.map(CFString::from_static_string));
     let mut values = std::ptr::null();
     // SAFETY: Both input objects live through the call and values is a valid out pointer.
@@ -554,7 +594,7 @@ fn attribute_pair(window: &AXUIElement, names: [&'static str; 2]) -> Option<(CFT
         accessibility_sys::AXUIElementCopyMultipleAttributeValues(
             window.as_concrete_TypeRef(),
             keys.as_concrete_TypeRef(),
-            accessibility_sys::kAXCopyMultipleAttributeOptionStopOnError,
+            0, // Keep successful entries when an optional attribute is unsupported.
             &mut values,
         )
     };
@@ -563,32 +603,13 @@ fn attribute_pair(window: &AXUIElement, names: [&'static str; 2]) -> Option<(CFT
     }
     // SAFETY: Copy returns an owned array of Core Foundation objects.
     let values = unsafe { CFArray::<CFType>::wrap_under_create_rule(values) };
-    if error != accessibility_sys::kAXErrorSuccess || values.len() != 2 {
+    let mut entries = values.iter();
+    if error != accessibility_sys::kAXErrorSuccess || entries.len() != N {
         return None;
     }
-    Some((values.get(0)?.clone(), values.get(1)?.clone()))
-}
-
-fn is_window(window: &AXUIElement) -> PlatformResult<bool> {
-    if let Some((role, subrole)) = attribute_pair(
-        window,
-        [
-            accessibility_sys::kAXRoleAttribute,
-            accessibility_sys::kAXSubroleAttribute,
-        ],
-    ) {
-        if let (Some(role), Some(subrole)) =
-            (role.downcast::<CFString>(), subrole.downcast::<CFString>())
-        {
-            return Ok(role == kAXWindowRole && allowed_subrole(&subrole.to_string()));
-        }
-    }
-    if optional_cf_string(window, &AXAttribute::role())?.as_deref() != Some(kAXWindowRole) {
-        return Ok(false);
-    }
-
-    let subrole = optional_cf_string(window, &AXAttribute::subrole())?;
-    Ok(subrole.as_deref().is_none_or(allowed_subrole))
+    Some(std::array::from_fn(|_| {
+        entries.next().expect("checked array length").clone()
+    }))
 }
 
 fn allowed_subrole(subrole: &str) -> bool {
@@ -597,12 +618,9 @@ fn allowed_subrole(subrole: &str) -> bool {
         && subrole != kAXSystemFloatingWindowSubrole
 }
 
-fn window_rect(window: &AXUIElement, space: CoordinateSpace) -> PlatformResult<Rect> {
-    Ok(space.native_rect_to_panes(native_window_rect(window)?))
-}
-
 fn native_window_rect(window: &AXUIElement) -> PlatformResult<Rect> {
-    if let Some((position, size)) = attribute_pair(window, [kAXPositionAttribute, kAXSizeAttribute])
+    if let Some([position, size]) =
+        read_attributes(window, [kAXPositionAttribute, kAXSizeAttribute])
     {
         if let Ok(rect) = decode_rect(position, size) {
             return Ok(rect);
@@ -633,33 +651,14 @@ fn element_pid(element: &AXUIElement) -> PlatformResult<pid_t> {
     }
 }
 
-fn optional_cf_string(
-    element: &AXUIElement,
-    attribute: &AXAttribute<core_foundation::string::CFString>,
-) -> PlatformResult<Option<String>> {
-    Ok(optional_attribute(element, attribute)?.map(|value| value.to_string()))
-}
-
-fn optional_cf_boolean(
-    element: &AXUIElement,
-    attribute: &AXAttribute<CFBoolean>,
-) -> PlatformResult<Option<bool>> {
-    Ok(optional_attribute(element, attribute)?.map(bool::from))
-}
-
 fn optional_custom_cf_boolean(
     element: &AXUIElement,
     name: &'static str,
 ) -> PlatformResult<Option<bool>> {
     let attribute = AXAttribute::<CFType>::new(&CFString::from_static_string(name));
-    match element.attribute(&attribute) {
-        Ok(value) => Ok(value.downcast::<CFBoolean>().map(bool::from)),
-        Err(error) if optional_accessibility_error(&error) => Ok(None),
-        Err(error) => Err(map_accessibility_error(
-            "failed to read macOS accessibility attribute",
-            error,
-        )),
-    }
+    Ok(optional_attribute(element, &attribute)?
+        .and_then(|value| value.downcast_into::<CFBoolean>())
+        .map(bool::from))
 }
 
 fn optional_attribute<T: TCFType>(
