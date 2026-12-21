@@ -12,8 +12,8 @@ use std::{
     sync::{Arc, Mutex},
 };
 pub struct RegisteredHotkeys {
-    _manager: GlobalHotKeyManager,
-    _keys: Vec<HotKey>,
+    manager: GlobalHotKeyManager,
+    keys: HashMap<Command, HotKey>,
     command_by_id: HashMap<u32, Command>,
 }
 
@@ -22,7 +22,7 @@ impl RegisteredHotkeys {
         let manager = GlobalHotKeyManager::new().map_err(|error| {
             PlatformError::Native(format!("failed to create hotkey manager: {error}"))
         })?;
-        let mut keys = Vec::with_capacity(bindings.len());
+        let mut keys = HashMap::with_capacity(bindings.len());
         let mut command_by_id = HashMap::with_capacity(bindings.len());
 
         for binding in bindings {
@@ -42,14 +42,65 @@ impl RegisteredHotkeys {
                 continue;
             }
             command_by_id.insert(hotkey.id(), binding.command);
-            keys.push(hotkey);
+            keys.insert(binding.command, hotkey);
         }
 
         Ok(Self {
-            _manager: manager,
-            _keys: keys,
+            manager,
+            keys,
             command_by_id,
         })
+    }
+
+    pub fn active(&self, command: Command) -> bool {
+        self.keys.contains_key(&command)
+    }
+
+    // Reserve the new shortcut before releasing the old one. Only publish
+    // the new dispatch mapping after the configuration write succeeds.
+    pub fn replace(
+        &mut self,
+        command: Command,
+        new: Option<HotKey>,
+        save: impl FnOnce() -> Result<(), String>,
+    ) -> Result<(), String> {
+        let old = self.keys.get(&command).copied();
+        if new == old {
+            return save();
+        }
+        if let Some(key) = new {
+            self.manager
+                .register(key)
+                .map_err(|e| format!("Shortcut unavailable. {e}"))?;
+        }
+        if let Some(key) = old {
+            if let Err(error) = self.manager.unregister(key) {
+                if let Some(new) = new {
+                    let _ = self.manager.unregister(new);
+                }
+                return Err(error.to_string());
+            }
+            self.keys.remove(&command);
+            self.command_by_id.remove(&key.id());
+        }
+        if let Err(error) = save() {
+            if let Some(key) = new {
+                let _ = self.manager.unregister(key);
+            }
+            if let Some(key) = old {
+                self.manager
+                    .register(key)
+                    .map_err(|e| format!("{error}. Could not restore shortcut. {e}"))?;
+                self.keys.insert(command, key);
+                self.command_by_id.insert(key.id(), command);
+            }
+            return Err(error);
+        }
+        if let Some(key) = new {
+            self.keys.insert(command, key);
+            self.command_by_id.insert(key.id(), command);
+        }
+        Ok(())
     }
 
     pub fn invocation(&self, id: u32) -> Option<CommandInvocation> {

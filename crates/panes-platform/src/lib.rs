@@ -9,6 +9,8 @@
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod desktop;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod settings;
 
 use std::collections::{HashMap, VecDeque};
 

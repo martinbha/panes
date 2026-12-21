@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; font-src data:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Panes Settings</title>
+<style>
+@font-face {
+  font-family:"Bricolage Grotesque"; font-weight:500;
+  src:url(data:font/ttf;base64,{{medium}}) format("truetype");
+}
+@font-face {
+  font-family:"Bricolage Grotesque"; font-weight:700;
+  src:url(data:font/ttf;base64,{{bold}}) format("truetype");
+}
+:root {
+  color-scheme:light dark;
+  --bg:#fff; --sidebar:#e6e7e9; --ink:#242424; --nav:#404043;
+  --muted:#66666a; --line:#0000001a; --selection:#00000017;
+  --button:#f3f3f4; --hover:#0000000c; --accent:#0879e5; --warn:#ad3121;
+  font:500 14px/1.3 "Bricolage Grotesque",system-ui,sans-serif;
+  color:var(--ink); background:var(--bg);
+}
+@media(prefers-color-scheme:dark) {
+  :root {
+    --bg:#1e1f21; --sidebar:#232427; --ink:#e3e3e5; --nav:#ededee;
+    --muted:#b4b4b8; --line:#ffffff19; --selection:#ffffff17;
+    --button:#333437; --hover:#ffffff0d; --accent:#439eff; --warn:#ffab9e;
+  }
+}
+* {box-sizing:border-box}
+[hidden],#notice:empty {display:none!important}
+body {display:grid; grid-template-columns:190px 1fr; height:100vh; margin:0}
+h1,h2,h3,p {margin:0}
+h1 {font-size:24px; line-height:1.15}
+h2,h3 {font-size:15px}
+small,p,.version {color:var(--muted)}
+small {display:block; font-size:13px}
+button,input {font:inherit; color:inherit; border-radius:6px; border:0}
+button {background:var(--button); padding:3px 12px; cursor:pointer; min-height:25px}
+button:disabled {opacity:.36; cursor:default}
+button:hover:enabled {box-shadow:inset 0 0 0 100px var(--hover)}
+button:active:enabled {background:var(--selection)}
+:focus-visible,.listening {outline:2px solid var(--accent); outline-offset:2px}
+aside,nav,.page {display:flex; flex-direction:column}
+aside {
+  padding:18px; gap:18px; background:var(--sidebar); color:var(--nav);
+  border-right:1px solid var(--line);
+}
+.logo {width:48px; height:48px}
+.brand {font-size:20px; line-height:1.2; font-weight:700}
+nav {gap:18px}
+nav button {
+  display:flex; align-items:center; gap:9px; padding:9px;
+  border-radius:9px; background:transparent; text-align:left;
+}
+nav button[aria-current] {background:var(--selection)}
+nav svg,.clear svg {
+  width:16px; height:16px; fill:none; stroke:currentColor;
+  stroke-width:1.6; stroke-linecap:round; stroke-linejoin:round;
+}
+.version {margin-top:auto}
+.page {overflow:auto; padding:28px; gap:22px; min-width:0}
+.page > * {flex-shrink:0}
+.row,header {display:flex; align-items:center; gap:8px}
+header {justify-content:space-between}
+.name {flex:1}
+.group {display:grid; gap:10px}
+.group+.group,details, main section+h3 {border-top:1px solid var(--line); padding-top:22px}
+#login {position:relative; width:34px; min-height:20px; border-radius:20px; background:#939397}
+#login:after {
+  content:''; position:absolute; width:16px; height:16px; background:white;
+  border-radius:50%; left:2px; top:2px; box-shadow:0 1px 3px #0003;
+}
+#login[aria-checked=true] {background:#1482f6}
+#login[aria-checked=true]:after {left:16px}
+#shortcuts {padding-top:0; gap:16px}
+header {position:sticky; top:0; background:var(--bg); z-index:1; padding:28px 0 6px}
+input {background:var(--button); width:156px; padding:6px 10px; font-size:13px}
+main {min-height:0}
+main section {display:grid; gap:10px; margin:10px 0 22px}
+main .row {scroll-margin-top:80px}
+.key {font-size:13px; min-width:110px; font-variant-numeric:tabular-nums}
+body.windows .key {min-width:150px}
+.tools {display:flex; gap:8px}
+.clear {background:transparent; color:var(--muted); padding:4px}
+.clear svg {display:block}
+summary {cursor:pointer}
+pre {white-space:pre-wrap; overflow-wrap:anywhere; font:inherit; color:var(--muted)}
+#notice {
+  position:fixed; z-index:2; bottom:16px; left:calc(50% + 95px); transform:translateX(-50%);
+  width:max-content; max-width:calc(100% - 230px); padding:9px 14px; border-radius:9px;
+  background:var(--bg); border:1px solid var(--line); box-shadow:0 2px 16px #0002; overflow-wrap:anywhere;
+}
+.warning {color:var(--warn)}
+</style>
+<aside>
+  <div class="logo">{{icon}}</div>
+  <div class="brand">Panes</div>
+  <nav aria-label="Settings">
+    <button aria-controls="general" aria-current="page">
+      <svg viewBox="0 0 24 24"><path d="M3 5h4m4 0h10M3 12h10m4 0h4M3 19h6m4 0h8"/><circle cx="9" cy="5" r="2"/><circle cx="15" cy="12" r="2"/><circle cx="11" cy="19" r="2"/></svg>
+      General
+    </button>
+    <button aria-controls="shortcuts">
+      <svg viewBox="0 0 24 24"><rect x="2" y="5" width="20" height="14" rx="3"/><path d="M6 9h.2M10 9h.2M14 9h.2M18 9h.2M6 12h.2M10 12h.2M14 12h.2M18 12h.2M8 15h8"/></svg>
+      Shortcuts
+    </button>
+    <button aria-controls="about">
+      <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M10.5 11H12v5m-1.5 0h3M12 8h.1"/></svg>
+      About
+    </button>
+  </nav>
+  <div class="version">Version {{version}}</div>
+</aside>
+<section class="page" id="general" aria-label="General">
+  <h1>General</h1>
+  <div class="group">
+    <div class="row">
+      <div class="name" id="loginLabel">Launch at login</div>
+      <button id="login" role="switch" aria-labelledby="loginLabel" aria-describedby="loginHint" aria-checked="false" disabled></button>
+    </div>
+    <p id="loginHint"></p>
+  </div>
+  <div class="group" id="access" hidden>
+    <div class="row">
+      <h2 class="name">Accessibility</h2>
+      <button id="permission">Open System Settings</button>
+    </div>
+    <p id="accessHint"></p>
+  </div>
+  <div class="group">
+    <div class="row">
+      <h2 class="name">Keyboard shortcuts</h2>
+      <button id="edit">Edit shortcuts</button>
+    </div>
+    <p>Choose the keys you use to move and resize windows.</p>
+  </div>
+</section>
+<section class="page" id="shortcuts" aria-label="Shortcuts" hidden>
+  <header>
+    <h1>Shortcuts</h1>
+    <input id="search" type="search" aria-label="Filter commands" placeholder="Filter commands">
+  </header>
+  <p>Click a shortcut, then press new keys. Esc cancels.</p>
+  <main></main>
+</section>
+<section class="page" id="about" aria-label="About" hidden>
+  <h1>About</h1>
+  <div class="group">
+    <h2>Panes {{version}}</h2>
+    <p>Move, resize, and arrange windows with keyboard shortcuts.</p>
+  </div>
+  <details>
+    <summary>Bricolage Grotesque license</summary>
+    <pre>{{license}}</pre>
+  </details>
+</section>
+<div role="status" id="notice"></div>
+<template id="binding">
+  <div class="row">
+    <div class="name"></div>
+    <button class="key"></button>
+    <div class="tools">
+      <button title="Restore default">Reset</button>
+      <button class="clear" title="Clear shortcut"><svg viewBox="0 0 20 20"><path d="M5 5l10 10M5 15L15 5"/></svg></button>
+    </div>
+  </div>
+</template>
+<script>
+'use strict';
+const $ = selector => document.querySelector(selector);
+const send = message => window.ipc.postMessage(message);
+let state, recording, timer, changed;
+function selectPage(id) {
+  stop();
+  $('#notice').textContent = '';
+  for (const button of document.querySelectorAll('nav button')) {
+    const target = button.getAttribute('aria-controls');
+    document.getElementById(target).hidden = target !== id;
+    if (target === id) button.setAttribute('aria-current','page');
+    else button.removeAttribute('aria-current');
+  }
+}
+for (const button of document.querySelectorAll('nav button')) {
+  button.onclick = () => selectPage(button.getAttribute('aria-controls'));
+}
+$('#edit').onclick = () => {
+  selectPage('shortcuts');
+  $('#search').focus();
+};
+function notify(text, error=false) {
+  clearTimeout(timer);
+  $('#notice').textContent = text;
+  $('#notice').classList.toggle('warning',error);
+  timer = setTimeout(() => $('#notice').textContent='', error ? 6500 : 1800);
+}
+function pretty(value) {
+  if (!value) return 'Set shortcut';
+  const mac = state.trusted !== null;
+  const names = {Control:mac?'⌃':'Ctrl', Alt:mac?'⌥':'Alt', Shift:mac?'⇧':'Shift',
+    Super:mac?'⌘':'Win', ArrowLeft:'←', ArrowUp:'↑', ArrowRight:'→', ArrowDown:'↓',
+    Backspace:mac?'⌫':'Backspace', Enter:mac?'↩':'Enter', Equal:'=', Minus:'−'};
+  return value.split('+').map(k => names[k] || k.replace(/^(Key|Digit)/,'')).join(mac?'  ':' + ');
+}
+function stop() {
+  if (!recording) return;
+  const {button,row} = recording;
+  recording = null;
+  button.textContent = pretty(row.key);
+  button.classList.remove('listening');
+  send('stop');
+}
+function save(row, key) {
+  stop();
+  changed = row.id;
+  send(row.id+' '+(key || ''));
+}
+window.captured = id => {
+  if (recording) save(recording.row, state.rows.find(r=>r.id===id).key);
+};
+function list() {
+  const main = $('main');
+  main.replaceChildren();
+  const groups = new Map();
+  const query = $('#search').value.trim().toLowerCase();
+  for (const row of state.rows) {
+    if (!(row.group+' '+row.label).toLowerCase().includes(query)) continue;
+    if (!groups.has(row.group)) {
+      const heading = document.createElement('h3');
+      heading.textContent = row.group;
+      const section = document.createElement('section');
+      main.append(heading, section);
+      groups.set(row.group,section);
+    }
+    const item = $('#binding').content.firstElementChild.cloneNode(true);
+    const [button, reset, clear] = item.querySelectorAll('button');
+    const name = item.querySelector('.name');
+    name.textContent = row.label;
+    if (row.key && !row.active) {
+      const hint = document.createElement('small');
+      hint.textContent = 'Shortcut unavailable';
+      hint.className = 'warning';
+      name.append(hint);
+    }
+    button.textContent = pretty(row.key);
+    button.id = row.id;
+    button.setAttribute('aria-label',row.label+', '+button.textContent);
+    button.onclick = () => {
+      if (recording) return stop();
+      recording = {row,button};
+      button.focus();
+      button.classList.add('listening');
+      button.textContent = 'Press keys…';
+      send('record');
+    };
+    button.onblur = stop;
+    reset.disabled = row.key===row.original && (!row.key || row.active);
+    reset.title += row.original ? ' ('+pretty(row.original)+')' : ' (unassigned)';
+    clear.disabled = !row.key;
+    for (const control of [reset,clear]) control.setAttribute('aria-label',control.title+' for '+row.label);
+    reset.onclick = () => save(row,row.original);
+    clear.onclick = () => save(row,'');
+    groups.get(row.group).append(item);
+  }
+  if (!groups.size) main.textContent = 'No matching commands.';
+}
+window.render = data => {
+  stop();
+  state = data;
+  const mac = data.trusted !== null;
+  document.body.classList.toggle("windows", !mac);
+  $('#login').disabled = !data.available;
+  $('#login').setAttribute('aria-checked',String(data.enabled));
+  $('#loginHint').textContent = !data.available ? (mac?'Requires the signed Panes.app bundle.':'Unavailable on this system.') :
+    data.approval ? 'Approve Panes in System Settings → Login Items.' : 'Start Panes automatically when you sign in.';
+  $('#access').hidden = !mac;
+  $('#permission').hidden = data.trusted;
+  $('#accessHint').textContent = data.trusted ? 'Panes has permission to move and resize windows.' : 'Allow Panes to move and resize windows.';
+  list();
+  if (data.error) notify(data.error,true);
+  else if (changed) notify('Shortcut saved');
+  if (changed) document.getElementById(changed)?.focus({preventScroll:true});
+  changed = null;
+};
+$('#search').oninput = list;
+$('#login').onclick = () => { $('#login').disabled = true; send('login'); };
+$('#permission').onclick = () => send('permission');
+window.addEventListener('blur',stop);
+window.addEventListener('focus',()=>{ if (state) send('refresh'); });
+window.addEventListener('keydown', e => {
+  if (!recording) return;
+  e.preventDefault();
+  if (e.repeat || /^(Control|Alt|Meta|Shift)(Left|Right)$/.test(e.code)) return;
+  if (e.code==='Escape') return stop();
+  if (!e.ctrlKey && !e.altKey && !e.metaKey) {
+    notify(state.trusted===null?'Include Ctrl, Alt or Windows.':'Include Control, Option or Command.',true);
+    return;
+  }
+  const keys = [e.ctrlKey && 'Control',e.altKey && 'Alt',e.shiftKey && 'Shift',e.metaKey && 'Super',e.code];
+  save(recording.row,keys.filter(Boolean).join('+'));
+});
+send('ready');
+</script>
+</html>
