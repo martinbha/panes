@@ -129,7 +129,6 @@ pub struct PendingHotkeys {
     runs: VecDeque<(u32, usize)>,
     pending_presses: usize,
     max_pending_presses: usize,
-    wake_scheduled: bool,
 }
 
 impl Default for PendingHotkeys {
@@ -145,11 +144,11 @@ impl PendingHotkeys {
             runs: VecDeque::new(),
             pending_presses: 0,
             max_pending_presses: max_pending_presses.max(1),
-            wake_scheduled: false,
         }
     }
 
     /// Adds one press and returns whether the caller must post a wake-up.
+    #[inline]
     pub fn enqueue(&mut self, hotkey_id: u32) -> bool {
         if self.pending_presses >= self.max_pending_presses {
             return false;
@@ -161,18 +160,12 @@ impl PendingHotkeys {
         }
         self.pending_presses += 1;
 
-        if self.wake_scheduled {
-            false
-        } else {
-            self.wake_scheduled = true;
-            true
-        }
+        self.pending_presses == 1
     }
 
     /// Drains pending runs and permits a subsequent press to schedule a wake-up.
     pub fn drain(&mut self) -> Vec<(u32, usize)> {
         self.pending_presses = 0;
-        self.wake_scheduled = false;
         self.runs.drain(..).collect()
     }
 
