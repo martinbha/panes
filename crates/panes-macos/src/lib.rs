@@ -2,14 +2,12 @@
 
 use std::{
     cell::RefCell,
-    collections::HashMap,
     fmt::Display,
     rc::Rc,
     time::{Duration, Instant},
 };
 
 mod accessibility_authorization;
-mod coordinates;
 mod launch_at_login;
 mod screen;
 mod window;
@@ -17,30 +15,29 @@ mod window;
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSAlert, NSApplication};
 use objc2_foundation::NSString;
-use panes_core::{Command, CommandCategory, Point, Rect, WindowId};
-use panes_platform::desktop::{self, ICON_SIZE, RegisteredHotkeys, command_menu_id};
+use panes_core::{CommandCategory, Point, Rect, WindowId};
+use panes_platform::desktop::{self, ICON_SIZE, RegisteredHotkeys};
+use panes_platform::settings::{Commands, Preference, SETTINGS_ID, Settings};
 use panes_platform::{
     CommandInvocation, HotkeyBinding, LaunchAtLoginStatus, MenuEntry, NativePlatform,
     PlatformError, PlatformResult, ScreenInfo, WindowInfo, default_hotkey_bindings,
-    default_menu_entries, startup_login_status, toggle_login_status,
+    default_menu_entries, startup_login_status, toggle_launch_at_login,
 };
 use tao::{
-    event::{Event, StartCause},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
     platform::macos::{ActivationPolicy, EventLoopExtMacOS},
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
     menu::{
-        CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+        Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
         accelerator::{Accelerator, CMD_OR_CTRL, Code},
     },
 };
 
 const QUIT_MENU_ID: &str = "panes.quit";
 const GUIDE_MENU_ID: &str = "panes.guide";
-const ACCESSIBILITY_MENU_ID: &str = "panes.accessibility";
-const LAUNCH_AT_LOGIN_MENU_ID: &str = "panes.launch-at-login";
 const ACCESSIBILITY_POLL_INTERVAL: Duration = Duration::from_secs(1);
 
 pub struct MacOsPlatform {
@@ -62,30 +59,11 @@ impl MacOsPlatform {
     }
 
     fn invocation_for_menu_id(&self, menu_id: &MenuId) -> Option<CommandInvocation> {
-        desktop::menu_invocation(&self.tray.as_ref()?.command_by_menu_id, menu_id.as_ref())
+        self.tray.as_ref()?.commands.invocation(menu_id.as_ref())
     }
 
     fn invocation_for_hotkey_id(&self, id: u32) -> Option<CommandInvocation> {
         self.hotkeys.as_ref()?.invocation(id)
-    }
-
-    fn set_accessibility_trusted(&self, trusted: bool) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
-        let (text, enabled) = accessibility_menu_item_state(trusted);
-        tray.accessibility_item.set_text(text);
-        tray.accessibility_item.set_enabled(enabled);
-    }
-
-    fn set_launch_at_login_status(&self, status: LaunchAtLoginStatus) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
-        let (text, enabled, checked) = launch_at_login_menu_item_state(status);
-        tray.launch_at_login_item.set_text(text);
-        tray.launch_at_login_item.set_enabled(enabled);
-        tray.launch_at_login_item.set_checked(checked);
     }
 }
 
@@ -106,10 +84,11 @@ impl NativePlatform for MacOsPlatform {
     }
 
     fn screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
-        let snapshot = Rc::new(screen::desktop_snapshot()?);
-        let screens = snapshot.screens.clone();
-        self.desktop.replace(Some(snapshot));
-        Ok(screens)
+        self.read_screens(true)
+    }
+
+    fn command_screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
+        self.read_screens(false)
     }
 
     fn front_window(&self) -> PlatformResult<Option<WindowInfo>> {
@@ -143,10 +122,7 @@ impl NativePlatform for MacOsPlatform {
     }
 
     fn show_tray_menu(&mut self, entries: &[MenuEntry]) -> PlatformResult<()> {
-        let status = self
-            .launch_at_login_status()
-            .unwrap_or(LaunchAtLoginStatus::Unavailable);
-        self.show_tray_menu_with_launch_status(entries, status)
+        self.create_tray(entries)
     }
 
     fn launch_at_login_status(&self) -> PlatformResult<LaunchAtLoginStatus> {
@@ -159,14 +135,8 @@ impl NativePlatform for MacOsPlatform {
 }
 
 impl MacOsPlatform {
-    fn show_tray_menu_with_launch_status(
-        &mut self,
-        entries: &[MenuEntry],
-        launch_at_login_status: LaunchAtLoginStatus,
-    ) -> PlatformResult<()> {
-        let trusted = accessibility_authorization::is_trusted();
-        let (menu, command_by_menu_id, accessibility_item, launch_at_login_item) =
-            build_tray_menu(entries, trusted, launch_at_login_status)?;
+    fn create_tray(&mut self, entries: &[MenuEntry]) -> PlatformResult<()> {
+        let (menu, commands) = build_tray_menu(entries)?;
         let icon = panes_icon()?;
         let tray_icon = TrayIconBuilder::new()
             .with_tooltip("panes")
@@ -179,9 +149,7 @@ impl MacOsPlatform {
         self.tray = Some(TrayState {
             _tray_icon: tray_icon,
             _menu: menu,
-            command_by_menu_id,
-            accessibility_item,
-            launch_at_login_item,
+            commands,
         });
         Ok(())
     }
@@ -204,12 +172,19 @@ impl MacOsPlatform {
         result
     }
 
+    fn read_screens(&self, include_names: bool) -> PlatformResult<Vec<ScreenInfo>> {
+        let snapshot = Rc::new(screen::desktop_snapshot(include_names)?);
+        let screens = snapshot.screens.clone();
+        self.desktop.replace(Some(snapshot));
+        Ok(screens)
+    }
+
     fn desktop_snapshot(&self) -> PlatformResult<Rc<screen::DesktopSnapshot>> {
         if let Some(snapshot) = self.desktop.borrow().clone() {
             return Ok(snapshot);
         }
 
-        let snapshot = Rc::new(screen::desktop_snapshot()?);
+        let snapshot = Rc::new(screen::desktop_snapshot(false)?);
         self.desktop.replace(Some(snapshot.clone()));
         Ok(snapshot)
     }
@@ -237,15 +212,15 @@ pub fn run_keyboard_menu_app() -> ! {
 /// collapse into a single call with `repeats > 1` so the handler can apply
 /// one combined frame change instead of replaying the burst.
 pub fn run_keyboard_menu_app_with_handler<F, G>(
-    menu_entries: Vec<MenuEntry>,
+    mut menu_entries: Vec<MenuEntry>,
     hotkey_bindings: Vec<HotkeyBinding>,
     launch_at_login: Option<bool>,
     mut handle_command: F,
-    mut persist_launch_at_login: G,
+    mut persist: G,
 ) -> !
 where
     F: FnMut(CommandInvocation, usize) + 'static,
-    G: FnMut(bool) -> Result<(), String> + 'static,
+    G: FnMut(Preference) -> Result<(), String> + 'static,
 {
     // Run as an accessory app (like LSUIElement): panes never takes focus,
     // so the frontmost application keeps its focused window while the user
@@ -267,7 +242,9 @@ where
     let mut next_accessibility_check = None;
     let mut quitting = false;
 
-    event_loop.run(move |event, _, control_flow| {
+    let settings_proxy = event_loop.create_proxy();
+    let mut settings: Option<Settings> = None;
+    event_loop.run(move |event, target, control_flow| {
         if matches!(&event, Event::UserEvent(UserEvent::Menu(event)) if event.id() == QUIT_MENU_ID)
         {
             quitting = true;
@@ -285,9 +262,9 @@ where
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let launch_status = startup_login_status(&platform, launch_at_login);
+                let _ = startup_login_status(&platform, launch_at_login);
                 if let Err(error) = platform
-                    .show_tray_menu_with_launch_status(&menu_entries, launch_status)
+                    .show_tray_menu(&menu_entries)
                     .and_then(|()| platform.register_hotkeys(&hotkey_bindings))
                 {
                     eprintln!("panes failed to start native macOS input runtime: {error:?}");
@@ -295,62 +272,94 @@ where
                     return;
                 }
 
-                let trusted = accessibility_authorization::is_trusted();
-                platform.set_accessibility_trusted(trusted);
-                if !trusted {
-                    let trusted = accessibility_authorization::prompt();
-                    platform.set_accessibility_trusted(trusted);
-                    if !trusted {
-                        let next_check = Instant::now() + ACCESSIBILITY_POLL_INTERVAL;
-                        next_accessibility_check = Some(next_check);
-                        *control_flow = ControlFlow::WaitUntil(next_check);
-                    }
+                if !accessibility_authorization::is_trusted()
+                    && !accessibility_authorization::prompt()
+                {
+                    let next = Instant::now() + ACCESSIBILITY_POLL_INTERVAL;
+                    next_accessibility_check = Some(next);
+                    *control_flow = ControlFlow::WaitUntil(next);
                 }
             }
             Event::NewEvents(StartCause::ResumeTimeReached { .. }) => {
-                if accessibility_authorization::is_trusted() {
-                    platform.set_accessibility_trusted(true);
-                    next_accessibility_check = None;
-                    *control_flow = ControlFlow::Wait;
-                } else {
-                    let next_check = Instant::now() + ACCESSIBILITY_POLL_INTERVAL;
-                    next_accessibility_check = Some(next_check);
-                    *control_flow = ControlFlow::WaitUntil(next_check);
+                next_accessibility_check = (!accessibility_authorization::is_trusted())
+                    .then(|| Instant::now() + ACCESSIBILITY_POLL_INTERVAL);
+                *control_flow =
+                    next_accessibility_check.map_or(ControlFlow::Wait, ControlFlow::WaitUntil);
+                if next_accessibility_check.is_none() {
+                    let _ = settings_proxy.send_event(UserEvent::Settings("refresh".into()));
                 }
             }
             Event::UserEvent(UserEvent::Menu(event)) => {
-                if event.id() == ACCESSIBILITY_MENU_ID {
-                    let trusted = accessibility_authorization::prompt();
-                    platform.set_accessibility_trusted(trusted);
-                    if trusted {
-                        next_accessibility_check = None;
-                        *control_flow = ControlFlow::Wait;
-                    } else {
-                        if let Err(error) = accessibility_authorization::open_settings() {
-                            eprintln!("panes could not open Accessibility settings: {error:?}");
-                        }
-                        let next_check = Instant::now() + ACCESSIBILITY_POLL_INTERVAL;
-                        next_accessibility_check = Some(next_check);
-                        *control_flow = ControlFlow::WaitUntil(next_check);
-                    }
-                    return;
-                }
-
                 if event.id() == GUIDE_MENU_ID {
                     show_guide(&menu_entries);
                     return;
                 }
 
-                if event.id() == LAUNCH_AT_LOGIN_MENU_ID {
-                    platform.set_launch_at_login_status(toggle_login_status(
-                        &platform,
-                        &mut persist_launch_at_login,
-                    ));
+                if event.id() == SETTINGS_ID {
+                    let mtm = MainThreadMarker::new().unwrap();
+                    #[allow(deprecated)]
+                    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
+                    let proxy = settings_proxy.clone();
+                    if let Err(error) = Settings::open(&mut settings, target, move |message| {
+                        let _ = proxy.send_event(UserEvent::Settings(message));
+                    }) {
+                        let alert = NSAlert::new(mtm);
+                        alert.setMessageText(&NSString::from_str("Could not open Panes Settings"));
+                        alert.setInformativeText(&NSString::from_str(&error));
+                        let _ = alert.runModal();
+                    }
                     return;
                 }
 
                 if let Some(invocation) = platform.invocation_for_menu_id(event.id()) {
                     handle_command(invocation, 1);
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                settings = None;
+            }
+            Event::UserEvent(UserEvent::Settings(message)) => {
+                let Some(page) = settings.as_mut() else {
+                    return;
+                };
+                let result = match message.as_str() {
+                    "login" => toggle_launch_at_login(&platform, &mut |enabled| {
+                        persist(Preference::Login(enabled))
+                    })
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                    "permission" => {
+                        if accessibility_authorization::prompt() {
+                            Ok(())
+                        } else {
+                            let next = Instant::now() + ACCESSIBILITY_POLL_INTERVAL;
+                            next_accessibility_check = Some(next);
+                            *control_flow = ControlFlow::WaitUntil(next);
+                            accessibility_authorization::open_settings()
+                                .map_err(|e| format!("{e:?}"))
+                        }
+                    }
+                    _ => page.edit(
+                        &message,
+                        &mut menu_entries,
+                        platform.hotkeys.as_mut().unwrap(),
+                        &platform.tray.as_ref().unwrap().commands,
+                        &mut persist,
+                    ),
+                };
+                if message != "record" && message != "stop" {
+                    page.render(
+                        &menu_entries,
+                        platform.hotkeys.as_ref().unwrap(),
+                        platform
+                            .launch_at_login_status()
+                            .unwrap_or(LaunchAtLoginStatus::Unavailable),
+                        Some(accessibility_authorization::is_trusted()),
+                        result.err(),
+                    );
                 }
             }
             Event::UserEvent(UserEvent::HotkeysReady) => {
@@ -360,7 +369,12 @@ where
                     .unwrap_or_default();
                 for (id, repeats) in runs {
                     if let Some(invocation) = platform.invocation_for_hotkey_id(id) {
-                        handle_command(invocation, repeats);
+                        if !settings
+                            .as_ref()
+                            .is_some_and(|page| page.capture(invocation.command))
+                        {
+                            handle_command(invocation, repeats);
+                        }
                     }
                 }
             }
@@ -372,89 +386,18 @@ where
 struct TrayState {
     _tray_icon: TrayIcon,
     _menu: Menu,
-    command_by_menu_id: HashMap<String, Command>,
-    accessibility_item: MenuItem,
-    launch_at_login_item: CheckMenuItem,
+    commands: Commands,
 }
 
 #[derive(Debug)]
 enum UserEvent {
     Menu(MenuEvent),
     HotkeysReady,
+    Settings(String),
 }
 
-fn build_tray_menu(
-    entries: &[MenuEntry],
-    accessibility_trusted: bool,
-    launch_at_login_status: LaunchAtLoginStatus,
-) -> PlatformResult<(Menu, HashMap<String, Command>, MenuItem, CheckMenuItem)> {
-    let menu = Menu::new();
-    let mut command_by_menu_id = HashMap::with_capacity(entries.len());
-
-    let (accessibility_text, accessibility_enabled) =
-        accessibility_menu_item_state(accessibility_trusted);
-    let accessibility_item = MenuItem::with_id(
-        ACCESSIBILITY_MENU_ID,
-        accessibility_text,
-        accessibility_enabled,
-        None,
-    );
-    menu.append(&accessibility_item).map_err(|error| {
-        native_error("failed to append Accessibility permission menu item", error)
-    })?;
-
-    let (launch_text, launch_enabled, launch_checked) =
-        launch_at_login_menu_item_state(launch_at_login_status);
-    let launch_at_login_item = CheckMenuItem::with_id(
-        LAUNCH_AT_LOGIN_MENU_ID,
-        launch_text,
-        launch_enabled,
-        launch_checked,
-        None,
-    );
-    menu.append(&launch_at_login_item)
-        .map_err(|error| native_error("failed to append launch-at-login menu item", error))?;
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|error| native_error("failed to append menu separator", error))?;
-
-    for category in CommandCategory::ALL {
-        let submenu = Submenu::new(category.label(), true);
-        let mut has_items = false;
-
-        for entry in entries
-            .iter()
-            .filter(|entry| entry.command.category() == *category)
-        {
-            let menu_id = command_menu_id(entry.command);
-            let accelerator = entry
-                .accelerator
-                .as_deref()
-                .and_then(|accelerator| accelerator.parse::<Accelerator>().ok());
-            let item = MenuItem::with_id(menu_id.clone(), &entry.label, true, accelerator);
-            submenu.append(&item).map_err(|error| {
-                native_error(
-                    format!("failed to append {} menu item", entry.command.label()),
-                    error,
-                )
-            })?;
-            command_by_menu_id.insert(menu_id, entry.command);
-            has_items = true;
-        }
-
-        if has_items {
-            menu.append(&submenu).map_err(|error| {
-                native_error(
-                    format!("failed to append {} submenu", category.label()),
-                    error,
-                )
-            })?;
-        }
-    }
-
-    let separator = PredefinedMenuItem::separator();
-    menu.append(&separator)
-        .map_err(|error| native_error("failed to append menu separator", error))?;
-
+fn build_tray_menu(entries: &[MenuEntry]) -> PlatformResult<(Menu, Commands)> {
+    let (menu, commands) = Commands::build(entries)?;
     let guide = MenuItem::with_id(GUIDE_MENU_ID, "Guide", true, None);
     menu.append(&guide)
         .map_err(|error| native_error("failed to append guide menu item", error))?;
@@ -467,37 +410,11 @@ fn build_tray_menu(
     menu.append(&quit)
         .map_err(|error| native_error("failed to append quit menu item", error))?;
 
-    Ok((
-        menu,
-        command_by_menu_id,
-        accessibility_item,
-        launch_at_login_item,
-    ))
+    Ok((menu, commands))
 }
 
 fn quit_accelerator() -> Accelerator {
     Accelerator::new(Some(CMD_OR_CTRL), Code::KeyQ)
-}
-
-fn accessibility_menu_item_state(trusted: bool) -> (&'static str, bool) {
-    if trusted {
-        ("Accessibility Permission Granted", false)
-    } else {
-        ("Grant Accessibility Permission…", true)
-    }
-}
-
-fn launch_at_login_menu_item_state(status: LaunchAtLoginStatus) -> (&'static str, bool, bool) {
-    match status {
-        LaunchAtLoginStatus::Disabled | LaunchAtLoginStatus::Stale => {
-            ("Launch at Login", true, false)
-        }
-        LaunchAtLoginStatus::Enabled => ("Launch at Login", true, true),
-        LaunchAtLoginStatus::RequiresApproval => {
-            ("Launch at Login (Approval Required)", true, true)
-        }
-        LaunchAtLoginStatus::Unavailable => ("Launch at Login (Requires App Bundle)", false, false),
-    }
 }
 
 /// Shows a native alert listing every enabled action and its shortcut.
@@ -591,7 +508,8 @@ fn native_error(context: impl Display, error: impl Display) -> PlatformError {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use desktop::{icon_alpha, parse_hotkey};
+    use desktop::{command_menu_id, icon_alpha, parse_hotkey};
+    use panes_core::Command;
 
     #[test]
     fn default_hotkey_bindings_all_parse() {
@@ -665,38 +583,6 @@ mod tests {
         assert_eq!(
             command_menu_id(Command::LeftHalf),
             "panes.command.left-half"
-        );
-    }
-
-    #[test]
-    fn accessibility_menu_item_reflects_trust() {
-        assert_eq!(
-            accessibility_menu_item_state(false),
-            ("Grant Accessibility Permission…", true)
-        );
-        assert_eq!(
-            accessibility_menu_item_state(true),
-            ("Accessibility Permission Granted", false)
-        );
-    }
-
-    #[test]
-    fn launch_at_login_menu_item_reflects_native_status() {
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Disabled),
-            ("Launch at Login", true, false)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Enabled),
-            ("Launch at Login", true, true)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::RequiresApproval),
-            ("Launch at Login (Approval Required)", true, true)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Unavailable),
-            ("Launch at Login (Requires App Bundle)", false, false)
         );
     }
 

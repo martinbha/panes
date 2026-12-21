@@ -9,10 +9,15 @@
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub mod desktop;
+#[cfg(any(target_os = "macos", target_os = "windows"))]
+pub mod settings;
 
 use std::collections::{HashMap, VecDeque};
 
 use panes_core::{Command, Point, Rect, WindowId};
+
+mod coordinates;
+pub use coordinates::CoordinateSpace;
 
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct ScreenId(pub u64);
@@ -24,6 +29,27 @@ pub struct ScreenInfo {
     pub name: String,
     pub frame: Rect,
     pub work_area: Rect,
+}
+
+/// Select by frame overlap, using the lowest screen ID to resolve equal areas.
+#[must_use]
+pub fn screen_with_largest_window_overlap(
+    window_rect: Rect,
+    screens: &[ScreenInfo],
+) -> Option<&ScreenInfo> {
+    screens
+        .iter()
+        .filter_map(|screen| {
+            window_rect
+                .intersection(screen.frame)
+                .map(|intersection| (screen, intersection.area()))
+        })
+        .min_by(|(left_screen, left_area), (right_screen, right_area)| {
+            right_area
+                .total_cmp(left_area)
+                .then_with(|| left_screen.id.0.cmp(&right_screen.id.0))
+        })
+        .map(|(screen, _)| screen)
 }
 
 /// A native window snapshot whose [`Self::rect`] is in panes coordinates.
@@ -126,7 +152,6 @@ pub struct PendingHotkeys {
     runs: VecDeque<(u32, usize)>,
     pending_presses: usize,
     max_pending_presses: usize,
-    wake_scheduled: bool,
 }
 
 impl Default for PendingHotkeys {
@@ -142,11 +167,11 @@ impl PendingHotkeys {
             runs: VecDeque::new(),
             pending_presses: 0,
             max_pending_presses: max_pending_presses.max(1),
-            wake_scheduled: false,
         }
     }
 
     /// Adds one press and returns whether the caller must post a wake-up.
+    #[inline]
     pub fn enqueue(&mut self, hotkey_id: u32) -> bool {
         if self.pending_presses >= self.max_pending_presses {
             return false;
@@ -158,18 +183,12 @@ impl PendingHotkeys {
         }
         self.pending_presses += 1;
 
-        if self.wake_scheduled {
-            false
-        } else {
-            self.wake_scheduled = true;
-            true
-        }
+        self.pending_presses == 1
     }
 
     /// Drains pending runs and permits a subsequent press to schedule a wake-up.
     pub fn drain(&mut self) -> Vec<(u32, usize)> {
         self.pending_presses = 0;
-        self.wake_scheduled = false;
         self.runs.drain(..).collect()
     }
 
@@ -204,6 +223,11 @@ pub trait NativePlatform {
     fn front_window(&self) -> PlatformResult<Option<WindowInfo>>;
 
     fn set_window_rect(&self, window_id: WindowId, rect: Rect) -> PlatformResult<Rect>;
+
+    /// Commands need fresh screen geometry but may omit display names.
+    fn command_screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
+        self.screens()
+    }
 
     /// Command execution does not require a window title.
     fn command_window(&self) -> PlatformResult<Option<WindowInfo>> {
@@ -818,6 +842,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn constrained_windows_anchor_to_the_matching_half_edge() {
+        let work_area = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let actual = Rect::new(200.0, 100.0, 600.0, 800.0);
+
+        let left = align_constrained_rect(actual, Rect::new(0.0, 0.0, 500.0, 800.0), work_area);
+        let right = align_constrained_rect(actual, Rect::new(500.0, 0.0, 500.0, 800.0), work_area);
+
+        assert_eq!(left, Rect::new(0.0, 0.0, 600.0, 800.0));
+        assert_eq!(right, Rect::new(400.0, 0.0, 600.0, 800.0));
     }
 
     #[test]

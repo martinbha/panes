@@ -1,22 +1,20 @@
-use std::{cell::RefCell, collections::HashMap, fmt::Display, mem::size_of, sync::Once};
+use std::{cell::RefCell, fmt::Display, mem::size_of, sync::Once};
 
-use panes_core::{Command, CommandCategory, Point, Rect, WindowId};
-use panes_platform::desktop::{self, ICON_SIZE, RegisteredHotkeys, command_menu_id};
+use panes_core::{Point, Rect, WindowId};
+use panes_platform::desktop::{self, ICON_SIZE, RegisteredHotkeys};
+use panes_platform::settings::{Commands, Preference, SETTINGS_ID, Settings};
 use panes_platform::{
     CommandInvocation, HotkeyBinding, LaunchAtLoginStatus, MenuEntry, NativePlatform,
     PlatformError, PlatformResult, ScreenId, ScreenInfo, WindowInfo, align_constrained_rect,
-    startup_login_status, toggle_login_status,
+    startup_login_status, toggle_launch_at_login,
 };
 use tao::{
-    event::{Event, StartCause},
+    event::{Event, StartCause, WindowEvent},
     event_loop::{ControlFlow, EventLoopBuilder},
 };
 use tray_icon::{
     Icon, TrayIcon, TrayIconBuilder,
-    menu::{
-        CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
-        accelerator::Accelerator,
-    },
+    menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem},
 };
 use windows::{
     Win32::{
@@ -32,23 +30,21 @@ use windows::{
                 DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
             },
             WindowsAndMessaging::{
-                GWL_EXSTYLE, GWL_STYLE, GetCursorPos, GetDesktopWindow, GetForegroundWindow,
-                GetShellWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextLengthW,
-                GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-                IsZoomed, MONITORINFOF_PRIMARY, SW_RESTORE, SWP_NOACTIVATE, SWP_NOMOVE,
-                SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SetWindowPos, ShowWindow,
-                WINDOW_EX_STYLE, WINDOW_STYLE, WS_CHILD, WS_EX_TOOLWINDOW, WS_THICKFRAME,
+                GetCursorPos, GetDesktopWindow, GetForegroundWindow, GetShellWindow, GetWindowInfo,
+                GetWindowRect, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
+                IsIconic, IsWindow, IsWindowVisible, IsZoomed, MONITORINFOF_PRIMARY, SW_RESTORE,
+                SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER,
+                SetWindowPos, ShowWindow, WINDOWINFO, WS_CHILD, WS_EX_TOOLWINDOW, WS_THICKFRAME,
             },
         },
     },
     core::BOOL,
 };
 
-use crate::coordinates::{CoordinateSpace, frame_changes, rect_from_edges, rounded_i32};
+use crate::coordinates::{frame_changes, rect_from_edges, rounded_i32};
+use panes_platform::CoordinateSpace;
 
 const QUIT_MENU_ID: &str = "panes.quit";
-const LAUNCH_AT_LOGIN_MENU_ID: &str = "panes.launch-at-login";
-
 pub struct WindowsPlatform {
     tray: Option<TrayState>,
     hotkeys: Option<RegisteredHotkeys>,
@@ -67,21 +63,11 @@ impl WindowsPlatform {
     }
 
     fn invocation_for_menu_id(&self, menu_id: &MenuId) -> Option<CommandInvocation> {
-        desktop::menu_invocation(&self.tray.as_ref()?.command_by_menu_id, menu_id.as_ref())
+        self.tray.as_ref()?.commands.invocation(menu_id.as_ref())
     }
 
     fn invocation_for_hotkey_id(&self, id: u32) -> Option<CommandInvocation> {
         self.hotkeys.as_ref()?.invocation(id)
-    }
-
-    fn set_launch_at_login_status(&self, status: LaunchAtLoginStatus) {
-        let Some(tray) = &self.tray else {
-            return;
-        };
-        let (text, enabled, checked) = launch_at_login_menu_item_state(status);
-        tray.launch_at_login_item.set_text(text);
-        tray.launch_at_login_item.set_enabled(enabled);
-        tray.launch_at_login_item.set_checked(checked);
     }
 }
 
@@ -107,14 +93,11 @@ impl NativePlatform for WindowsPlatform {
     }
 
     fn screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
-        let screens = native_screens()?;
-        let space = coordinate_space_for(&screens)?;
-        self.coordinate_space.replace(Some(space));
+        self.read_screens(true)
+    }
 
-        Ok(screens
-            .into_iter()
-            .map(|screen| screen.into_panes_space(space))
-            .collect())
+    fn command_screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
+        self.read_screens(false)
     }
 
     fn front_window(&self) -> PlatformResult<Option<WindowInfo>> {
@@ -129,15 +112,9 @@ impl NativePlatform for WindowsPlatform {
         let space = self.coordinate_space()?;
         let result = (|| {
             let window = window_from_id(window_id)?;
-            // SAFETY: `window` was reconstructed from an opaque HWND and is checked before use.
-            if !unsafe { IsWindow(Some(window)).as_bool() } {
-                return Err(PlatformError::NotFound("Windows window no longer exists"));
-            }
-            if is_shell_or_tool_window(window) {
-                return Err(PlatformError::Unsupported(
-                    "Windows desktop, shell, child, and tool windows cannot be moved",
-                ));
-            }
+            let mut info = candidate_window(window)?.ok_or(PlatformError::Unsupported(
+                "Windows desktop, shell, child, and tool windows cannot be moved",
+            ))?;
             if !unsafe { IsWindowVisible(window).as_bool() } {
                 return Err(PlatformError::Unsupported(
                     "hidden Windows windows cannot be moved",
@@ -156,11 +133,12 @@ impl NativePlatform for WindowsPlatform {
                 // ShowWindow's return value reports the prior visibility
                 // state, not success.
                 let _ = unsafe { ShowWindow(window, SW_RESTORE) };
+                info = native_window_info(window)?;
             }
 
-            let before = rect_from_win32(native_window_bounds(window)?);
+            let before = rect_from_win32(info.rcWindow);
             let current = space.native_rect_to_panes(before);
-            let is_resizable = window_style(window) & WS_THICKFRAME == WS_THICKFRAME;
+            let is_resizable = info.dwStyle.contains(WS_THICKFRAME);
             let target = if is_resizable {
                 rect
             } else {
@@ -198,10 +176,7 @@ impl NativePlatform for WindowsPlatform {
     }
 
     fn show_tray_menu(&mut self, entries: &[MenuEntry]) -> PlatformResult<()> {
-        let status = self
-            .launch_at_login_status()
-            .unwrap_or(LaunchAtLoginStatus::Unavailable);
-        self.show_tray_menu_with_launch_status(entries, status)
+        self.create_tray(entries)
     }
 
     fn launch_at_login_status(&self) -> PlatformResult<LaunchAtLoginStatus> {
@@ -214,13 +189,8 @@ impl NativePlatform for WindowsPlatform {
 }
 
 impl WindowsPlatform {
-    fn show_tray_menu_with_launch_status(
-        &mut self,
-        entries: &[MenuEntry],
-        launch_at_login_status: LaunchAtLoginStatus,
-    ) -> PlatformResult<()> {
-        let (menu, command_by_menu_id, launch_at_login_item) =
-            build_tray_menu(entries, launch_at_login_status)?;
+    fn create_tray(&mut self, entries: &[MenuEntry]) -> PlatformResult<()> {
+        let (menu, commands) = build_tray_menu(entries)?;
         let tray_icon = TrayIconBuilder::new()
             .with_tooltip("panes")
             .with_icon(panes_icon()?)
@@ -231,8 +201,7 @@ impl WindowsPlatform {
         self.tray = Some(TrayState {
             _tray_icon: tray_icon,
             _menu: menu,
-            command_by_menu_id,
-            launch_at_login_item,
+            commands,
         });
         Ok(())
     }
@@ -240,11 +209,22 @@ impl WindowsPlatform {
     fn read_foreground(&self, include_title: bool) -> PlatformResult<Option<WindowInfo>> {
         // SAFETY: this reads the system foreground window without dereferencing application memory.
         let window = unsafe { GetForegroundWindow() };
-        if window.0.is_null() || is_shell_or_tool_window(window) {
+        let Some(info) = candidate_window(window)? else {
             return Ok(None);
-        }
+        };
 
-        window_info(window, self.coordinate_space()?, include_title).map(Some)
+        Ok(Some(window_info(
+            window,
+            &info,
+            self.coordinate_space()?,
+            include_title,
+        )))
+    }
+
+    fn read_screens(&self, include_names: bool) -> PlatformResult<Vec<ScreenInfo>> {
+        let (space, screens) = native_screens(include_names)?;
+        self.coordinate_space.replace(Some(space));
+        Ok(screens)
     }
 
     fn coordinate_space(&self) -> PlatformResult<CoordinateSpace> {
@@ -252,25 +232,24 @@ impl WindowsPlatform {
             return Ok(space);
         }
 
-        let space = coordinate_space()?;
+        let (space, _) = native_screens(false)?;
         self.coordinate_space.replace(Some(space));
         Ok(space)
     }
 }
 
-/// Runs the Windows tray and global-hotkey message loop without creating an
-/// application window. Each command is forwarded to `handle_command`, with
+/// Runs the Windows tray and opens Settings on demand. Each command is forwarded to `handle_command`, with
 /// consecutive queued hotkeys coalesced into one native frame update.
 pub fn run_keyboard_menu_app_with_handler<F, G>(
-    menu_entries: Vec<MenuEntry>,
+    mut menu_entries: Vec<MenuEntry>,
     hotkey_bindings: Vec<HotkeyBinding>,
     launch_at_login: Option<bool>,
     mut handle_command: F,
-    mut persist_launch_at_login: G,
+    mut persist: G,
 ) -> !
 where
     F: FnMut(CommandInvocation, usize) + 'static,
-    G: FnMut(bool) -> Result<(), String> + 'static,
+    G: FnMut(Preference) -> Result<(), String> + 'static,
 {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
@@ -284,14 +263,16 @@ where
     });
 
     let mut platform = WindowsPlatform::new();
-    event_loop.run(move |event, _, control_flow| {
+    let settings_proxy = event_loop.create_proxy();
+    let mut settings: Option<Settings> = None;
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
             Event::NewEvents(StartCause::Init) => {
-                let launch_status = startup_login_status(&platform, launch_at_login);
+                let _ = startup_login_status(&platform, launch_at_login);
                 if let Err(error) = platform
-                    .show_tray_menu_with_launch_status(&menu_entries, launch_status)
+                    .show_tray_menu(&menu_entries)
                     .and_then(|()| platform.register_hotkeys(&hotkey_bindings))
                 {
                     eprintln!("panes failed to start the Windows input runtime: {error:?}");
@@ -304,16 +285,59 @@ where
                     return;
                 }
 
-                if event.id() == LAUNCH_AT_LOGIN_MENU_ID {
-                    platform.set_launch_at_login_status(toggle_login_status(
-                        &platform,
-                        &mut persist_launch_at_login,
-                    ));
+                if event.id() == SETTINGS_ID {
+                    let proxy = settings_proxy.clone();
+                    if let Err(error) = Settings::open(&mut settings, target, move |message| {
+                        let _ = proxy.send_event(UserEvent::Settings(message));
+                    }) {
+                        use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MessageBoxW};
+                        use windows::core::{HSTRING, w};
+                        let details = HSTRING::from(format!("Could not open Settings. Check that Microsoft Edge WebView2 Runtime is installed.\n\n{error}"));
+                        // SAFETY: Both strings live through this synchronous dialog.
+                        unsafe { MessageBoxW(None, &details, w!("Panes Settings"), MB_ICONERROR); }
+
+                    }
                     return;
                 }
 
                 if let Some(invocation) = platform.invocation_for_menu_id(event.id()) {
                     handle_command(invocation, 1);
+                }
+            }
+            Event::WindowEvent {
+                event: WindowEvent::CloseRequested,
+                ..
+            } => {
+                settings = None;
+            }
+            Event::UserEvent(UserEvent::Settings(message)) => {
+                let Some(page) = settings.as_mut() else {
+                    return;
+                };
+                let result = match message.as_str() {
+                    "login" => toggle_launch_at_login(&platform, &mut |enabled| {
+                        persist(Preference::Login(enabled))
+                    })
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                    _ => page.edit(
+                        &message,
+                        &mut menu_entries,
+                        platform.hotkeys.as_mut().unwrap(),
+                        &platform.tray.as_ref().unwrap().commands,
+                        &mut persist,
+                    ),
+                };
+                if message != "record" && message != "stop" {
+                    page.render(
+                        &menu_entries,
+                        platform.hotkeys.as_ref().unwrap(),
+                        platform
+                            .launch_at_login_status()
+                            .unwrap_or(LaunchAtLoginStatus::Unavailable),
+                        None,
+                        result.err(),
+                    );
                 }
             }
             Event::UserEvent(UserEvent::HotkeysReady) => {
@@ -323,7 +347,12 @@ where
                     .unwrap_or_default();
                 for (id, repeats) in runs {
                     if let Some(invocation) = platform.invocation_for_hotkey_id(id) {
-                        handle_command(invocation, repeats);
+                        if !settings
+                            .as_ref()
+                            .is_some_and(|page| page.capture(invocation.command))
+                        {
+                            handle_command(invocation, repeats);
+                        }
                     }
                 }
             }
@@ -335,90 +364,24 @@ where
 struct TrayState {
     _tray_icon: TrayIcon,
     _menu: Menu,
-    command_by_menu_id: HashMap<String, Command>,
-    launch_at_login_item: CheckMenuItem,
+    commands: Commands,
 }
 
 #[derive(Debug)]
 enum UserEvent {
     Menu(MenuEvent),
     HotkeysReady,
+    Settings(String),
 }
 
-fn build_tray_menu(
-    entries: &[MenuEntry],
-    launch_at_login_status: LaunchAtLoginStatus,
-) -> PlatformResult<(Menu, HashMap<String, Command>, CheckMenuItem)> {
-    let menu = Menu::new();
-    let mut command_by_menu_id = HashMap::with_capacity(entries.len());
-
-    let (launch_text, launch_enabled, launch_checked) =
-        launch_at_login_menu_item_state(launch_at_login_status);
-    let launch_at_login_item = CheckMenuItem::with_id(
-        LAUNCH_AT_LOGIN_MENU_ID,
-        launch_text,
-        launch_enabled,
-        launch_checked,
-        None,
-    );
-    menu.append(&launch_at_login_item)
-        .map_err(|error| native_error("failed to append launch-at-login menu item", error))?;
+fn build_tray_menu(entries: &[MenuEntry]) -> PlatformResult<(Menu, Commands)> {
+    let (menu, commands) = Commands::build(entries)?;
     menu.append(&PredefinedMenuItem::separator())
-        .map_err(|error| native_error("failed to append menu separator", error))?;
-
-    for category in CommandCategory::ALL {
-        let submenu = Submenu::new(category.label(), true);
-        let mut has_items = false;
-
-        for entry in entries
-            .iter()
-            .filter(|entry| entry.command.category() == *category)
-        {
-            let menu_id = command_menu_id(entry.command);
-            let accelerator = entry
-                .accelerator
-                .as_deref()
-                .and_then(|accelerator| accelerator.parse::<Accelerator>().ok());
-            let item = MenuItem::with_id(menu_id.clone(), &entry.label, true, accelerator);
-            submenu.append(&item).map_err(|error| {
-                native_error(
-                    format!("failed to append {} menu item", entry.command.label()),
-                    error,
-                )
-            })?;
-            command_by_menu_id.insert(menu_id, entry.command);
-            has_items = true;
-        }
-
-        if has_items {
-            menu.append(&submenu).map_err(|error| {
-                native_error(
-                    format!("failed to append {} submenu", category.label()),
-                    error,
-                )
-            })?;
-        }
-    }
-
-    menu.append(&PredefinedMenuItem::separator())
-        .map_err(|error| native_error("failed to append menu separator", error))?;
+        .map_err(|e| native_error("failed to add separator", e))?;
     menu.append(&MenuItem::with_id(QUIT_MENU_ID, "Quit Panes", true, None))
         .map_err(|error| native_error("failed to append quit menu item", error))?;
 
-    Ok((menu, command_by_menu_id, launch_at_login_item))
-}
-
-fn launch_at_login_menu_item_state(status: LaunchAtLoginStatus) -> (&'static str, bool, bool) {
-    match status {
-        LaunchAtLoginStatus::Disabled | LaunchAtLoginStatus::Stale => {
-            ("Launch at Login", true, false)
-        }
-        LaunchAtLoginStatus::Enabled => ("Launch at Login", true, true),
-        LaunchAtLoginStatus::RequiresApproval => {
-            ("Launch at Login (Approval Required)", true, true)
-        }
-        LaunchAtLoginStatus::Unavailable => ("Launch at Login (Unavailable)", false, false),
-    }
+    Ok((menu, commands))
 }
 
 fn panes_icon() -> PlatformResult<Icon> {
@@ -432,31 +395,17 @@ fn panes_icon() -> PlatformResult<Icon> {
 
 #[derive(Default)]
 struct MonitorCollector {
-    screens: Vec<NativeScreenInfo>,
+    include_names: bool,
+    space: Option<CoordinateSpace>,
+    screens: Vec<ScreenInfo>,
     error: Option<PlatformError>,
 }
 
-struct NativeScreenInfo {
-    id: ScreenId,
-    name: String,
-    frame: Rect,
-    work_area: Rect,
-    is_primary: bool,
-}
-
-impl NativeScreenInfo {
-    fn into_panes_space(self, space: CoordinateSpace) -> ScreenInfo {
-        ScreenInfo {
-            id: self.id,
-            name: self.name,
-            frame: space.native_rect_to_panes(self.frame),
-            work_area: space.native_rect_to_panes(self.work_area),
-        }
-    }
-}
-
-fn native_screens() -> PlatformResult<Vec<NativeScreenInfo>> {
-    let mut collector = MonitorCollector::default();
+fn native_screens(include_names: bool) -> PlatformResult<(CoordinateSpace, Vec<ScreenInfo>)> {
+    let mut collector = MonitorCollector {
+        include_names,
+        ..MonitorCollector::default()
+    };
     // SAFETY: the callback receives the valid pointer to `collector` for the duration of this
     // synchronous enumeration, and does not retain it.
     let result = unsafe {
@@ -481,21 +430,15 @@ fn native_screens() -> PlatformResult<Vec<NativeScreenInfo>> {
         return Err(PlatformError::NotFound("no Windows monitors found"));
     }
 
-    Ok(collector.screens)
-}
-
-fn coordinate_space() -> PlatformResult<CoordinateSpace> {
-    let screens = native_screens()?;
-    coordinate_space_for(&screens)
-}
-
-fn coordinate_space_for(screens: &[NativeScreenInfo]) -> PlatformResult<CoordinateSpace> {
-    let primary = screens
-        .iter()
-        .find(|screen| screen.is_primary)
+    // The primary monitor can appear anywhere in the enumeration.
+    let space = collector
+        .space
         .ok_or(PlatformError::NotFound("Windows primary monitor not found"))?;
-
-    Ok(CoordinateSpace::from_primary_frame(primary.frame))
+    for screen in &mut collector.screens {
+        screen.frame = space.native_rect_to_panes(screen.frame);
+        screen.work_area = space.native_rect_to_panes(screen.work_area);
+    }
+    Ok((space, collector.screens))
 }
 
 fn destination_work_area(space: CoordinateSpace, rect: Rect) -> PlatformResult<Rect> {
@@ -521,19 +464,7 @@ fn destination_work_area(space: CoordinateSpace, rect: Rect) -> PlatformResult<R
         ));
     }
 
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..MONITORINFO::default()
-    };
-    // SAFETY: `info` has the required cbSize and writable storage for the
-    // monitor returned immediately above.
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info).as_bool() } {
-        return Err(native_error(
-            "failed to read Windows destination monitor",
-            windows::core::Error::from_win32(),
-        ));
-    }
-
+    let info = monitor_info(monitor, false)?.monitorInfo;
     Ok(space.native_rect_to_panes(rect_from_win32(info.rcWork)))
 }
 
@@ -549,24 +480,46 @@ unsafe extern "system" fn collect_monitor(
     _clip_rect: *mut RECT,
     data: LPARAM,
 ) -> BOOL {
-    // SAFETY: `data` is created from a unique mutable reference in `screens` and the callback is
-    // invoked synchronously by EnumDisplayMonitors.
+    // SAFETY: EnumDisplayMonitors passes the unique collector pointer synchronously.
     let collector = unsafe { &mut *(data.0 as *mut MonitorCollector) };
-    match native_screen_info(monitor) {
-        Ok(screen) => {
-            collector.screens.push(screen);
-            true.into()
-        }
+    let info = match monitor_info(monitor, collector.include_names) {
+        Ok(info) => info,
         Err(error) => {
             collector.error = Some(error);
-            false.into()
+            return false.into();
         }
+    };
+    let frame = rect_from_win32(info.monitorInfo.rcMonitor);
+    if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 {
+        collector.space = Some(CoordinateSpace::from_primary_frame(frame));
     }
+    let name = if collector.include_names {
+        let end = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        String::from_utf16_lossy(&info.szDevice[..end])
+    } else {
+        String::new()
+    };
+    collector.screens.push(ScreenInfo {
+        id: ScreenId(monitor.0 as usize as u64),
+        name,
+        frame,
+        work_area: rect_from_win32(info.monitorInfo.rcWork),
+    });
+    true.into()
 }
 
-fn native_screen_info(monitor: HMONITOR) -> PlatformResult<NativeScreenInfo> {
+fn monitor_info(monitor: HMONITOR, include_name: bool) -> PlatformResult<MONITORINFOEXW> {
     let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // GetMonitorInfoW uses cbSize to decide whether to retrieve the device name.
+    info.monitorInfo.cbSize = if include_name {
+        size_of::<MONITORINFOEXW>() as u32
+    } else {
+        size_of::<MONITORINFO>() as u32
+    };
     // SAFETY: `info` has the required cbSize and is valid writable storage for GetMonitorInfoW.
     if !unsafe {
         GetMonitorInfoW(
@@ -582,34 +535,21 @@ fn native_screen_info(monitor: HMONITOR) -> PlatformResult<NativeScreenInfo> {
         ));
     }
 
-    let device_name_end = info
-        .szDevice
-        .iter()
-        .position(|character| *character == 0)
-        .unwrap_or(info.szDevice.len());
-    let name = String::from_utf16_lossy(&info.szDevice[..device_name_end]);
-
-    Ok(NativeScreenInfo {
-        id: ScreenId(monitor.0 as usize as u64),
-        name,
-        frame: rect_from_win32(info.monitorInfo.rcMonitor),
-        work_area: rect_from_win32(info.monitorInfo.rcWork),
-        is_primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-    })
+    Ok(info)
 }
 
 fn window_info(
     window: HWND,
+    info: &WINDOWINFO,
     space: CoordinateSpace,
     include_title: bool,
-) -> PlatformResult<WindowInfo> {
-    let style = window_style(window);
+) -> WindowInfo {
     let mut process_id = 0;
     // SAFETY: `window` is returned by GetForegroundWindow and `process_id` is writable storage.
     unsafe { GetWindowThreadProcessId(window, Some(&mut process_id)) };
 
-    let bounds = native_window_bounds(window)?;
-    Ok(WindowInfo {
+    let bounds = info.rcWindow;
+    WindowInfo {
         id: WindowId(window.0 as usize as u64),
         app_id: format!("pid:{process_id}"),
         app_generation: process_generation(process_id),
@@ -619,13 +559,13 @@ fn window_info(
             String::new()
         },
         rect: space.native_rect_to_panes(rect_from_win32(bounds)),
-        is_resizable: style & WS_THICKFRAME == WS_THICKFRAME,
+        is_resizable: info.dwStyle.contains(WS_THICKFRAME),
         // The runtime turns these states into clear unsupported-window errors rather than trying
         // to move a window the operating system or application has made unavailable.
         is_minimized: unsafe { IsIconic(window).as_bool() },
         is_hidden: !unsafe { IsWindowVisible(window).as_bool() },
         is_fullscreen: is_fullscreen_window(window, bounds),
-    })
+    }
 }
 
 fn process_generation(process_id: u32) -> u64 {
@@ -663,40 +603,46 @@ fn is_fullscreen_window(window: HWND, window_rect: RECT) -> bool {
         return false;
     }
 
-    let mut monitor_info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..MONITORINFO::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut monitor_info).as_bool() } {
-        return false;
-    }
-
-    window_rect.left == monitor_info.rcMonitor.left
-        && window_rect.top == monitor_info.rcMonitor.top
-        && window_rect.right == monitor_info.rcMonitor.right
-        && window_rect.bottom == monitor_info.rcMonitor.bottom
+    monitor_info(monitor, false).is_ok_and(|info| info.monitorInfo.rcMonitor == window_rect)
 }
 
-fn is_shell_or_tool_window(window: HWND) -> bool {
-    // SAFETY: these are system-owned HWND comparisons and style lookups for a foreground handle.
-    unsafe {
-        window == GetDesktopWindow()
-            || window == GetShellWindow()
-            || window_style(window) & WS_CHILD == WS_CHILD
-            || window_ex_style(window) & WS_EX_TOOLWINDOW == WS_EX_TOOLWINDOW
+// Read fresh bounds and both style words together, including when
+// revalidating the handle immediately before a move.
+fn candidate_window(window: HWND) -> PlatformResult<Option<WINDOWINFO>> {
+    // SAFETY: compare opaque handles without accessing window memory.
+    if window.0.is_null() || unsafe { window == GetDesktopWindow() || window == GetShellWindow() } {
+        return Ok(None);
     }
+    let info = native_window_info(window)?;
+    if info.dwStyle.contains(WS_CHILD) || info.dwExStyle.contains(WS_EX_TOOLWINDOW) {
+        return Ok(None);
+    }
+    Ok(Some(info))
+}
+
+fn native_window_info(window: HWND) -> PlatformResult<WINDOWINFO> {
+    let mut info = WINDOWINFO {
+        cbSize: size_of::<WINDOWINFO>() as u32,
+        ..WINDOWINFO::default()
+    };
+    // SAFETY: the buffer has the required cbSize and is writable for this call.
+    unsafe { GetWindowInfo(window, &mut info) }.map_err(|error| {
+        // SAFETY: IsWindow accepts a potentially stale handle.
+        if unsafe { IsWindow(Some(window)).as_bool() } {
+            native_error("failed to read Windows window information", error)
+        } else {
+            PlatformError::NotFound("Windows window no longer exists")
+        }
+    })?;
+    Ok(info)
 }
 
 fn window_rect(window: HWND, space: CoordinateSpace) -> PlatformResult<Rect> {
-    Ok(space.native_rect_to_panes(rect_from_win32(native_window_bounds(window)?)))
-}
-
-fn native_window_bounds(window: HWND) -> PlatformResult<RECT> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is valid writable storage and the caller supplies a valid HWND.
     unsafe { GetWindowRect(window, &mut rect) }
         .map_err(|error| native_error("failed to read Windows window rectangle", error))?;
-    Ok(rect)
+    Ok(space.native_rect_to_panes(rect_from_win32(rect)))
 }
 
 fn window_title(window: HWND) -> String {
@@ -706,16 +652,6 @@ fn window_title(window: HWND) -> String {
     // SAFETY: `buffer` has enough writable UTF-16 code units including a terminator.
     let copied = unsafe { GetWindowTextW(window, &mut buffer) }.max(0) as usize;
     String::from_utf16_lossy(&buffer[..copied.min(length)])
-}
-
-fn window_style(window: HWND) -> WINDOW_STYLE {
-    // SAFETY: this reads the documented style word for an HWND obtained from Windows.
-    WINDOW_STYLE(unsafe { GetWindowLongPtrW(window, GWL_STYLE) } as u32)
-}
-
-fn window_ex_style(window: HWND) -> WINDOW_EX_STYLE {
-    // SAFETY: this reads the documented extended style word for an HWND obtained from Windows.
-    WINDOW_EX_STYLE(unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32)
 }
 
 fn rect_from_win32(rect: RECT) -> Rect {
@@ -730,9 +666,7 @@ fn native_rect(rect: Rect) -> PlatformResult<(i32, i32, i32, i32)> {
         rect.size.height,
     ];
     let [Some(x), Some(y), Some(width), Some(height)] = values.map(rounded_i32) else {
-        return Err(PlatformError::Native(
-            "Windows window rectangle is outside the native coordinate range".to_owned(),
-        ));
+        return Err(native_coordinate_overflow());
     };
 
     if width <= 0 || height <= 0 {
@@ -745,6 +679,9 @@ fn native_rect(rect: Rect) -> PlatformResult<(i32, i32, i32, i32)> {
 }
 
 fn window_from_id(id: WindowId) -> PlatformResult<HWND> {
+    if id.0 == 0 {
+        return Err(PlatformError::NotFound("Windows window no longer exists"));
+    }
     let raw = usize::try_from(id.0).map_err(|_| {
         PlatformError::NotFound("Windows window identifier is not valid on this architecture")
     })?;
@@ -774,29 +711,52 @@ mod tests {
     use super::*;
 
     #[test]
-    fn launch_at_login_menu_item_reflects_native_status() {
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Disabled),
-            ("Launch at Login", true, false)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Enabled),
-            ("Launch at Login", true, true)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Stale),
-            ("Launch at Login", true, false)
-        );
-        assert_eq!(
-            launch_at_login_menu_item_state(LaunchAtLoginStatus::Unavailable),
-            ("Launch at Login (Unavailable)", false, false)
-        );
-    }
-
-    #[test]
     fn process_generation_uses_the_current_process_creation_time() {
         let process_id = std::process::id();
 
         assert_ne!(process_generation(process_id), u64::from(process_id));
+    }
+
+    #[test]
+    fn window_snapshot_matches_native_bounds_and_filters_tool_windows() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DestroyWindow, WINDOW_EX_STYLE, WS_OVERLAPPEDWINDOW,
+        };
+        use windows::core::w;
+
+        for style in [WINDOW_EX_STYLE::default(), WS_EX_TOOLWINDOW] {
+            // SAFETY: use a hidden, thread-owned window of a built-in Win32 class.
+            let window = unsafe {
+                CreateWindowExW(
+                    style,
+                    w!("STATIC"),
+                    w!("Panes test"),
+                    WS_OVERLAPPEDWINDOW,
+                    10,
+                    20,
+                    400,
+                    300,
+                    None,
+                    None,
+                    None,
+                    None,
+                )
+            }
+            .unwrap();
+            let candidate = candidate_window(window);
+            let mut bounds = RECT::default();
+            // SAFETY: the handle belongs to this thread and bounds is writable.
+            let read = unsafe { GetWindowRect(window, &mut bounds) };
+            // SAFETY: release the test window before checking the results.
+            unsafe { DestroyWindow(window) }.unwrap();
+            read.unwrap();
+            if style == WS_EX_TOOLWINDOW {
+                assert!(candidate.unwrap().is_none());
+            } else {
+                let info = candidate.unwrap().unwrap();
+                assert_eq!(info.rcWindow, bounds);
+                assert!(info.dwStyle.contains(WS_THICKFRAME));
+            }
+        }
     }
 }

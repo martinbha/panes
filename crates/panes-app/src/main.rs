@@ -47,7 +47,7 @@ fn main() -> ExitCode {
                 loaded.config.hotkey_bindings,
                 login,
                 dispatch,
-                move |enabled| persist_launch_at_login(&config_path, enabled),
+                move |change| persist_preference(&config_path, change),
             );
         }
         AppMode::RuntimeSummary => {
@@ -88,7 +88,7 @@ fn main() -> ExitCode {
                 loaded.config.hotkey_bindings,
                 login,
                 dispatch,
-                move |enabled| persist_launch_at_login(&config_path, enabled),
+                move |change| persist_preference(&config_path, change),
             );
         }
         AppMode::RuntimeSummary => {
@@ -234,14 +234,21 @@ fn report_config_problems(loaded: &panes_runtime::config::ConfigLoad) {
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
-fn persist_launch_at_login(
+fn persist_preference(
     config_path: &Option<std::path::PathBuf>,
-    enabled: bool,
+    change: panes_platform::settings::Preference,
 ) -> Result<(), String> {
     let path = config_path
         .as_deref()
         .ok_or_else(|| "the platform config directory is unavailable".to_owned())?;
-    panes_runtime::config::save_launch_at_login(path, enabled).map_err(|error| error.to_string())
+    use panes_platform::settings::Preference;
+    match change {
+        Preference::Login(enabled) => panes_runtime::config::save_launch_at_login(path, enabled),
+        Preference::Shortcut(command, key) => {
+            panes_runtime::config::save_hotkey(path, command, &key)
+        }
+    }
+    .map_err(|error| error.to_string())
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]

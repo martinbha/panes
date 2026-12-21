@@ -16,8 +16,9 @@ use accessibility_sys::{
     AXError, AXUIElementGetPid, AXUIElementSetAttributeValue, AXValueCreate, AXValueGetType,
     AXValueGetTypeID, AXValueGetValue, AXValueRef, error_string, kAXErrorAPIDisabled,
     kAXErrorAttributeUnsupported, kAXErrorNoValue, kAXFloatingWindowSubrole,
-    kAXFocusedApplicationAttribute, kAXPositionAttribute, kAXSizeAttribute, kAXSystemDialogSubrole,
-    kAXSystemFloatingWindowSubrole, kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole, pid_t,
+    kAXFocusedApplicationAttribute, kAXMinimizedAttribute, kAXPositionAttribute, kAXRoleAttribute,
+    kAXSizeAttribute, kAXSubroleAttribute, kAXSystemDialogSubrole, kAXSystemFloatingWindowSubrole,
+    kAXValueTypeCGPoint, kAXValueTypeCGSize, kAXWindowRole, pid_t,
 };
 use core_foundation::{
     array::CFArray,
@@ -28,9 +29,12 @@ use core_foundation::{
 use core_graphics::geometry::{CGPoint, CGSize};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use panes_core::{RecentWindows, Rect, WindowId};
-use panes_platform::{PlatformError, PlatformResult, ScreenId, WindowInfo, align_constrained_rect};
+use panes_platform::{
+    CoordinateSpace, PlatformError, PlatformResult, ScreenInfo, WindowInfo, align_constrained_rect,
+    screen_with_largest_window_overlap,
+};
 
-use crate::{accessibility_authorization, coordinates::CoordinateSpace};
+use crate::accessibility_authorization;
 
 const AX_ENHANCED_USER_INTERFACE_ATTRIBUTE: &str = "AXEnhancedUserInterface";
 const AX_FULL_SCREEN_ATTRIBUTE: &str = "AXFullScreen";
@@ -74,6 +78,13 @@ impl WindowCache {
     /// reads.
     fn id_for(&self, window: &AXUIElement) -> WindowId {
         let mut state = self.state.borrow_mut();
+        // Consecutive hotkeys usually target the same window. Check it
+        // before comparing against every retained accessibility element.
+        if let Some(id) = state.recent_windows.most_recent() {
+            if state.windows.get(&id) == Some(window) {
+                return id;
+            }
+        }
         if let Some((&id, _)) = state.windows.iter().find(|(_, cached)| *cached == window) {
             return id;
         }
@@ -105,14 +116,23 @@ pub(crate) fn front_window_in(
         return Ok(None);
     };
     let _ = application.set_messaging_timeout(1.0);
-    let Some(window) = focused_or_first_window(&application)? else {
+    let read = |window| window_info(cache, window, space, include_title);
+    if let Some(window) = optional_attribute(&application, &AXAttribute::focused_window())? {
+        if let Some(info) = read(window)? {
+            return Ok(Some(info));
+        }
+    }
+
+    // Some Chromium PWAs and system windows only expose the application list.
+    let Some(windows) = optional_attribute(&application, &AXAttribute::windows())? else {
         return Ok(None);
     };
-
-    let info = window_info(&window, space, cache.id_for(&window), include_title)?;
-    cache.remember(info.id, window);
-
-    Ok(Some(info))
+    for window in &windows {
+        if let Some(info) = read(window.clone())? {
+            return Ok(Some(info));
+        }
+    }
+    Ok(None)
 }
 
 // Never exit halfway through a temporary change to another application's
@@ -145,7 +165,7 @@ pub(crate) fn set_window_rect_in(
     window_id: WindowId,
     rect: Rect,
     space: CoordinateSpace,
-    screens: &[panes_platform::ScreenInfo],
+    screens: &[ScreenInfo],
     observed: Option<&WindowInfo>,
 ) -> PlatformResult<Rect> {
     ensure_accessibility_permission()?;
@@ -158,18 +178,14 @@ pub(crate) fn set_window_rect_in(
         Some(info) => (space.panes_rect_to_native(info.rect), info.is_resizable),
         None => (native_window_rect(&window)?, is_size_settable(&window)),
     };
-    let destination_work_area = destination_work_area(space, requested_native_rect, screens);
-    let moved_across_displays = screen_id_for_native_rect(space, current_native_rect, screens)
-        .zip(screen_id_for_native_rect(
-            space,
-            requested_native_rect,
-            screens,
-        ))
-        .is_some_and(|(source, destination)| source != destination);
+    let destination_work_area = space.panes_rect_to_native(destination_work_area(rect, screens));
+    let moved_across_displays = can_resize && screens.len() > 1 && {
+        let current = space.native_rect_to_panes(current_native_rect);
+        screen_with_largest_window_overlap(current, screens)
+            .zip(screen_with_largest_window_overlap(rect, screens))
+            .is_some_and(|(source, destination)| source.id != destination.id)
+    };
 
-    // Chromium-based apps can enable this application-level accessibility
-    // mode, which prevents ordinary window frame updates. Disable it around
-    // the write when present and restore the previous state afterwards.
     let _write = FRAME_WRITE
         .lock()
         .unwrap_or_else(|error| error.into_inner());
@@ -178,10 +194,6 @@ pub(crate) fn set_window_rect_in(
             "window manager is shutting down",
         ));
     }
-    if native_rects_match(current_native_rect, requested_native_rect) {
-        return Ok(space.native_rect_to_panes(current_native_rect));
-    }
-    let _restore = RestoreEnhancedUi(temporarily_disable_enhanced_user_interface(&window));
     apply_window_frame(
         &window,
         space,
@@ -209,58 +221,53 @@ fn apply_window_frame(
     moved_across_displays: bool,
     can_resize: bool,
 ) -> PlatformResult<Rect> {
-    let target = if can_resize {
+    let target = if can_resize || native_rects_match(current, requested) {
         requested
     } else {
         align_constrained_rect(current, requested, destination_work_area)
     };
-    let size_changed = !coordinates_match(current.size.width, target.size.width)
-        || !coordinates_match(current.size.height, target.size.height);
-    let position_changed = !coordinates_match(current.origin.x, target.origin.x)
-        || !coordinates_match(current.origin.y, target.origin.y);
-    let mut first_error = None;
+    let size_changed = can_resize && !sizes_match(current, target);
+    let position_changed = !positions_match(current, target);
+    if !size_changed && !position_changed {
+        // A fixed-size window may already be aligned inside the requested zone.
+        return Ok(space.native_rect_to_panes(current));
+    }
 
-    write_window_frame(
+    // Chromium-based apps can enable this application-level accessibility
+    // mode, which prevents ordinary window frame updates. Disable it around
+    // the write when present and restore the previous state afterwards.
+    let _restore = RestoreEnhancedUi(temporarily_disable_enhanced_user_interface(window));
+    let mut first_error = None;
+    let mut applied = write_window_frame(
         window,
         target,
-        can_resize && size_changed,
+        size_changed,
         position_changed,
+        moved_across_displays,
         &mut first_error,
-    );
+    )?;
 
-    let mut applied = native_window_rect(window)?;
-    if moved_across_displays
-        && can_resize
-        && !coordinates_match(applied.size.height, target.size.height)
-    {
-        // Retry the complete frame when the destination display's height has
-        // not taken yet. A final delayed attempt gives the target app time to
-        // process the display transition before sizing it again.
-        write_window_frame(window, target, true, true, &mut first_error);
-        applied = native_window_rect(window)?;
-        if !coordinates_match(applied.size.height, target.size.height) {
-            thread::sleep(Duration::from_millis(25));
-            write_window_frame(window, target, true, true, &mut first_error);
-            applied = native_window_rect(window)?;
+    // Give the target app time to process a display transition if the
+    // destination height still hasn't taken after an immediate retry.
+    if moved_across_displays && can_resize {
+        for attempt in 0..2 {
+            if coordinates_match(applied.size.height, target.size.height) {
+                break;
+            }
+            if attempt == 1 {
+                thread::sleep(Duration::from_millis(25));
+            }
+            applied = write_window_frame(window, target, true, true, true, &mut first_error)?;
         }
     }
 
     let aligned = align_constrained_rect(applied, requested, destination_work_area);
-    if !coordinates_match(applied.origin.x, aligned.origin.x)
-        || !coordinates_match(applied.origin.y, aligned.origin.y)
-    {
-        remember_first_error(
-            &mut first_error,
-            set_ax_point(
-                window,
-                kAXPositionAttribute,
-                CGPoint::new(aligned.origin.x, aligned.origin.y),
-            ),
-        );
+    if !positions_match(applied, aligned) {
+        remember_first_error(&mut first_error, set_position(window, aligned));
         applied = native_window_rect(window)?;
     }
 
-    if native_rects_match(applied, current) && !native_rects_match(requested, current) {
+    if native_rects_match(applied, current) {
         if let Some(error) = first_error {
             return Err(error);
         }
@@ -272,43 +279,30 @@ fn apply_window_frame(
 fn write_window_frame(
     window: &AXUIElement,
     target: Rect,
-    set_size: bool,
-    set_position: bool,
+    resize: bool,
+    reposition: bool,
+    moved_across_displays: bool,
     first_error: &mut Option<PlatformError>,
-) {
-    // macOS can constrain an AXSize update to the display the window is
-    // currently on. Resizing before and after the position update lets the
-    // destination display apply its own constraints.
-    if set_size {
-        remember_first_error(
-            first_error,
-            set_ax_size(
-                window,
-                kAXSizeAttribute,
-                CGSize::new(target.size.width, target.size.height),
-            ),
-        );
+) -> PlatformResult<Rect> {
+    if resize {
+        remember_first_error(first_error, set_size(window, target));
     }
-    if set_position {
-        remember_first_error(
-            first_error,
-            set_ax_point(
-                window,
-                kAXPositionAttribute,
-                CGPoint::new(target.origin.x, target.origin.y),
-            ),
-        );
+    if reposition {
+        remember_first_error(first_error, set_position(window, target));
     }
-    if set_size && (set_position || first_error.is_some()) {
-        remember_first_error(
-            first_error,
-            set_ax_size(
-                window,
-                kAXSizeAttribute,
-                CGSize::new(target.size.width, target.size.height),
-            ),
-        );
+
+    // Across displays the source screen may have constrained the first size.
+    // On the same display, use the normal readback to avoid a redundant write.
+    let retry_now = resize && (first_error.is_some() || reposition && moved_across_displays);
+    if retry_now {
+        remember_first_error(first_error, set_size(window, target));
     }
+    let applied = native_window_rect(window)?;
+    if resize && reposition && !retry_now && !sizes_match(applied, target) {
+        remember_first_error(first_error, set_size(window, target));
+        return native_window_rect(window);
+    }
+    Ok(applied)
 }
 
 fn remember_first_error(first_error: &mut Option<PlatformError>, result: PlatformResult<()>) {
@@ -319,54 +313,31 @@ fn remember_first_error(first_error: &mut Option<PlatformError>, result: Platfor
     }
 }
 
-fn destination_work_area(
-    space: CoordinateSpace,
-    requested_native_rect: Rect,
-    screens: &[panes_platform::ScreenInfo],
-) -> Rect {
-    let requested_panes_rect = space.native_rect_to_panes(requested_native_rect);
-
+fn destination_work_area(requested: Rect, screens: &[ScreenInfo]) -> Rect {
     screens
         .iter()
         .filter_map(|screen| {
             screen
                 .work_area
-                .intersection(requested_panes_rect)
+                .intersection(requested)
                 .map(|overlap| (screen.work_area, overlap.area()))
         })
         .max_by(|(_, left_area), (_, right_area)| left_area.total_cmp(right_area))
-        .map(|(work_area, _)| space.panes_rect_to_native(work_area))
-        .unwrap_or(requested_native_rect)
+        .map_or(requested, |(work_area, _)| work_area)
 }
 
-fn screen_id_for_native_rect(
-    space: CoordinateSpace,
-    native_rect: Rect,
-    screens: &[panes_platform::ScreenInfo],
-) -> Option<ScreenId> {
-    let rect = space.native_rect_to_panes(native_rect);
+fn positions_match(left: Rect, right: Rect) -> bool {
+    coordinates_match(left.origin.x, right.origin.x)
+        && coordinates_match(left.origin.y, right.origin.y)
+}
 
-    screens
-        .iter()
-        .filter_map(|screen| {
-            screen
-                .frame
-                .intersection(rect)
-                .map(|overlap| (screen.id, overlap.area()))
-        })
-        .max_by(|(left_id, left_area), (right_id, right_area)| {
-            left_area
-                .total_cmp(right_area)
-                .then_with(|| right_id.0.cmp(&left_id.0))
-        })
-        .map(|(id, _)| id)
+fn sizes_match(left: Rect, right: Rect) -> bool {
+    coordinates_match(left.size.width, right.size.width)
+        && coordinates_match(left.size.height, right.size.height)
 }
 
 fn native_rects_match(left: Rect, right: Rect) -> bool {
-    coordinates_match(left.origin.x, right.origin.x)
-        && coordinates_match(left.origin.y, right.origin.y)
-        && coordinates_match(left.size.width, right.size.width)
-        && coordinates_match(left.size.height, right.size.height)
+    positions_match(left, right) && sizes_match(left, right)
 }
 
 fn temporarily_disable_enhanced_user_interface(window: &AXUIElement) -> Option<AXUIElement> {
@@ -442,42 +413,6 @@ fn frontmost_application() -> Option<AXUIElement> {
     Some(AXUIElement::application(front.processIdentifier()))
 }
 
-fn focused_or_first_window(application: &AXUIElement) -> PlatformResult<Option<AXUIElement>> {
-    match application.attribute(&AXAttribute::focused_window()) {
-        Ok(window) if is_window(&window)? => return Ok(Some(window)),
-        // Some Chromium PWAs and system windows do not expose a focused AX
-        // window reliably. Their application window list is still usable.
-        Ok(_) => {}
-        Err(error) if optional_accessibility_error(&error) => {}
-        Err(error) => {
-            return Err(map_accessibility_error(
-                "failed to read focused macOS window",
-                error,
-            ));
-        }
-    }
-
-    let windows = match application.attribute(&AXAttribute::windows()) {
-        Ok(windows) => windows,
-        Err(error) if optional_accessibility_error(&error) => return Ok(None),
-        Err(error) => {
-            return Err(map_accessibility_error(
-                "failed to read macOS application windows",
-                error,
-            ));
-        }
-    };
-
-    for window in &windows {
-        let window = window.clone();
-        if is_window(&window)? {
-            return Ok(Some(window));
-        }
-    }
-
-    Ok(None)
-}
-
 fn ensure_accessibility_permission() -> PlatformResult<()> {
     if accessibility_authorization::is_trusted() {
         Ok(())
@@ -487,21 +422,56 @@ fn ensure_accessibility_permission() -> PlatformResult<()> {
 }
 
 fn window_info(
-    window: &AXUIElement,
+    cache: &WindowCache,
+    window: AXUIElement,
     space: CoordinateSpace,
-    id: WindowId,
     include_title: bool,
-) -> PlatformResult<WindowInfo> {
-    let pid = element_pid(window)?;
+) -> PlatformResult<Option<WindowInfo>> {
+    let attributes = read_attributes(
+        &window,
+        [
+            kAXRoleAttribute,
+            kAXSubroleAttribute,
+            kAXPositionAttribute,
+            kAXSizeAttribute,
+            kAXMinimizedAttribute,
+            AX_FULL_SCREEN_ATTRIBUTE,
+        ],
+    )
+    .map(WindowAttributes::decode)
+    .unwrap_or_default();
+
+    // A missing or malformed batch entry only needs its own fallback.
+    let role = match attributes.role {
+        Some(role) => Some(role),
+        None => optional_attribute(&window, &AXAttribute::role())?,
+    };
+    if !role.is_some_and(|role| role == kAXWindowRole) {
+        return Ok(None);
+    }
+    let subrole = match attributes.subrole {
+        Some(subrole) => Some(subrole),
+        None => optional_attribute(&window, &AXAttribute::subrole())?,
+    };
+    if subrole.is_some_and(|role| !allowed_subrole(&std::borrow::Cow::from(&role))) {
+        return Ok(None);
+    }
+
+    let pid = element_pid(&window)?;
     let app = NSRunningApplication::runningApplicationWithProcessIdentifier(pid);
     let title = if include_title {
-        optional_cf_string(window, &AXAttribute::title())?.unwrap_or_default()
+        optional_attribute(&window, &AXAttribute::title())?
+            .map(|value| value.to_string())
+            .unwrap_or_default()
     } else {
         String::new()
     };
-
-    Ok(WindowInfo {
-        id,
+    let rect = match attributes.rect {
+        Some(rect) => rect,
+        None => native_window_rect(&window)?,
+    };
+    let info = WindowInfo {
+        id: cache.id_for(&window),
         app_id: app
             .as_ref()
             .and_then(|app| app.bundleIdentifier())
@@ -509,13 +479,41 @@ fn window_info(
             .unwrap_or_else(|| format!("pid:{pid}")),
         app_generation: process_generation(pid),
         title,
-        rect: window_rect(window, space)?,
-        is_resizable: is_size_settable(window),
-        is_minimized: optional_cf_boolean(window, &AXAttribute::minimized())?.unwrap_or(false),
+        rect: space.native_rect_to_panes(rect),
+        is_resizable: is_size_settable(&window),
+        is_minimized: match attributes.minimized {
+            Some(value) => value,
+            None => optional_attribute(&window, &AXAttribute::minimized())?.is_some_and(bool::from),
+        },
         is_hidden: app.as_ref().is_some_and(|app| app.isHidden()),
-        is_fullscreen: optional_custom_cf_boolean(window, AX_FULL_SCREEN_ATTRIBUTE)?
-            .unwrap_or(false),
-    })
+        is_fullscreen: match attributes.fullscreen {
+            Some(value) => value,
+            None => optional_custom_cf_boolean(&window, AX_FULL_SCREEN_ATTRIBUTE)?.unwrap_or(false),
+        },
+    };
+    cache.remember(info.id, window);
+    Ok(Some(info))
+}
+
+#[derive(Default)]
+struct WindowAttributes {
+    role: Option<CFString>,
+    subrole: Option<CFString>,
+    rect: Option<Rect>,
+    minimized: Option<bool>,
+    fullscreen: Option<bool>,
+}
+
+impl WindowAttributes {
+    fn decode([role, subrole, position, size, minimized, fullscreen]: [CFType; 6]) -> Self {
+        Self {
+            role: role.downcast_into(),
+            subrole: subrole.downcast_into(),
+            rect: decode_rect(position, size).ok(),
+            minimized: minimized.downcast_into::<CFBoolean>().map(bool::from),
+            fullscreen: fullscreen.downcast_into::<CFBoolean>().map(bool::from),
+        }
+    }
 }
 
 fn process_generation(pid: pid_t) -> u64 {
@@ -546,7 +544,10 @@ fn process_generation(pid: pid_t) -> u64 {
 
 // Read related attributes in one round trip. Fall back to individual reads
 // for apps that reject a batch or return per-attribute errors.
-fn attribute_pair(window: &AXUIElement, names: [&'static str; 2]) -> Option<(CFType, CFType)> {
+fn read_attributes<const N: usize>(
+    window: &AXUIElement,
+    names: [&'static str; N],
+) -> Option<[CFType; N]> {
     let keys = CFArray::from_CFTypes(&names.map(CFString::from_static_string));
     let mut values = std::ptr::null();
     // SAFETY: Both input objects live through the call and values is a valid out pointer.
@@ -554,7 +555,7 @@ fn attribute_pair(window: &AXUIElement, names: [&'static str; 2]) -> Option<(CFT
         accessibility_sys::AXUIElementCopyMultipleAttributeValues(
             window.as_concrete_TypeRef(),
             keys.as_concrete_TypeRef(),
-            accessibility_sys::kAXCopyMultipleAttributeOptionStopOnError,
+            0, // Keep successful entries when an optional attribute is unsupported.
             &mut values,
         )
     };
@@ -563,32 +564,13 @@ fn attribute_pair(window: &AXUIElement, names: [&'static str; 2]) -> Option<(CFT
     }
     // SAFETY: Copy returns an owned array of Core Foundation objects.
     let values = unsafe { CFArray::<CFType>::wrap_under_create_rule(values) };
-    if error != accessibility_sys::kAXErrorSuccess || values.len() != 2 {
+    let mut entries = values.iter();
+    if error != accessibility_sys::kAXErrorSuccess || entries.len() != N {
         return None;
     }
-    Some((values.get(0)?.clone(), values.get(1)?.clone()))
-}
-
-fn is_window(window: &AXUIElement) -> PlatformResult<bool> {
-    if let Some((role, subrole)) = attribute_pair(
-        window,
-        [
-            accessibility_sys::kAXRoleAttribute,
-            accessibility_sys::kAXSubroleAttribute,
-        ],
-    ) {
-        if let (Some(role), Some(subrole)) =
-            (role.downcast::<CFString>(), subrole.downcast::<CFString>())
-        {
-            return Ok(role == kAXWindowRole && allowed_subrole(&subrole.to_string()));
-        }
-    }
-    if optional_cf_string(window, &AXAttribute::role())?.as_deref() != Some(kAXWindowRole) {
-        return Ok(false);
-    }
-
-    let subrole = optional_cf_string(window, &AXAttribute::subrole())?;
-    Ok(subrole.as_deref().is_none_or(allowed_subrole))
+    Some(std::array::from_fn(|_| {
+        entries.next().expect("checked array length").clone()
+    }))
 }
 
 fn allowed_subrole(subrole: &str) -> bool {
@@ -597,12 +579,9 @@ fn allowed_subrole(subrole: &str) -> bool {
         && subrole != kAXSystemFloatingWindowSubrole
 }
 
-fn window_rect(window: &AXUIElement, space: CoordinateSpace) -> PlatformResult<Rect> {
-    Ok(space.native_rect_to_panes(native_window_rect(window)?))
-}
-
 fn native_window_rect(window: &AXUIElement) -> PlatformResult<Rect> {
-    if let Some((position, size)) = attribute_pair(window, [kAXPositionAttribute, kAXSizeAttribute])
+    if let Some([position, size]) =
+        read_attributes(window, [kAXPositionAttribute, kAXSizeAttribute])
     {
         if let Ok(rect) = decode_rect(position, size) {
             return Ok(rect);
@@ -633,33 +612,14 @@ fn element_pid(element: &AXUIElement) -> PlatformResult<pid_t> {
     }
 }
 
-fn optional_cf_string(
-    element: &AXUIElement,
-    attribute: &AXAttribute<core_foundation::string::CFString>,
-) -> PlatformResult<Option<String>> {
-    Ok(optional_attribute(element, attribute)?.map(|value| value.to_string()))
-}
-
-fn optional_cf_boolean(
-    element: &AXUIElement,
-    attribute: &AXAttribute<CFBoolean>,
-) -> PlatformResult<Option<bool>> {
-    Ok(optional_attribute(element, attribute)?.map(bool::from))
-}
-
 fn optional_custom_cf_boolean(
     element: &AXUIElement,
     name: &'static str,
 ) -> PlatformResult<Option<bool>> {
     let attribute = AXAttribute::<CFType>::new(&CFString::from_static_string(name));
-    match element.attribute(&attribute) {
-        Ok(value) => Ok(value.downcast::<CFBoolean>().map(bool::from)),
-        Err(error) if optional_accessibility_error(&error) => Ok(None),
-        Err(error) => Err(map_accessibility_error(
-            "failed to read macOS accessibility attribute",
-            error,
-        )),
-    }
+    Ok(optional_attribute(element, &attribute)?
+        .and_then(|value| value.downcast_into::<CFBoolean>())
+        .map(bool::from))
 }
 
 fn optional_attribute<T: TCFType>(
@@ -725,19 +685,21 @@ fn ax_size(value: CFType, name: &'static str) -> PlatformResult<CGSize> {
     }
 }
 
-fn set_ax_point(element: &AXUIElement, name: &'static str, point: CGPoint) -> PlatformResult<()> {
+fn set_position(element: &AXUIElement, target: Rect) -> PlatformResult<()> {
+    let point = CGPoint::new(target.origin.x, target.origin.y);
     set_ax_value(
         element,
-        name,
+        kAXPositionAttribute,
         kAXValueTypeCGPoint,
         (&point as *const CGPoint).cast::<c_void>(),
     )
 }
 
-fn set_ax_size(element: &AXUIElement, name: &'static str, size: CGSize) -> PlatformResult<()> {
+fn set_size(element: &AXUIElement, target: Rect) -> PlatformResult<()> {
+    let size = CGSize::new(target.size.width, target.size.height);
     set_ax_value(
         element,
-        name,
+        kAXSizeAttribute,
         kAXValueTypeCGSize,
         (&size as *const CGSize).cast::<c_void>(),
     )
@@ -835,12 +797,11 @@ fn ax_error(context: &'static str, error: AXError) -> PlatformError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn batched_geometry_requires_position_then_size() {
+    fn geometry_values() -> (CFType, CFType) {
         let point = CGPoint::new(-52.0, 41.0);
         let size = CGSize::new(640.0, 480.0);
         // SAFETY: Each pointer matches its AXValue type and Create returns owned objects.
-        let (position, dimensions) = unsafe {
+        unsafe {
             (
                 CFType::wrap_under_create_rule(AXValueCreate(
                     kAXValueTypeCGPoint,
@@ -851,12 +812,42 @@ mod tests {
                     std::ptr::from_ref(&size).cast(),
                 ) as CFTypeRef),
             )
-        };
+        }
+    }
+
+    #[test]
+    fn batched_geometry_requires_position_then_size() {
+        let (position, dimensions) = geometry_values();
         assert_eq!(
             decode_rect(position.clone(), dimensions.clone()).unwrap(),
             Rect::new(-52.0, 41.0, 640.0, 480.0)
         );
         assert!(decode_rect(dimensions, position).is_err());
+    }
+
+    #[test]
+    fn missing_batch_entries_leave_other_window_attributes_intact() {
+        let (position, dimensions) = geometry_values();
+        // SAFETY: AXValueCreate copies the AXError and returns an owned value.
+        let unsupported = unsafe {
+            CFType::wrap_under_create_rule(AXValueCreate(
+                accessibility_sys::kAXValueTypeAXError,
+                std::ptr::from_ref(&kAXErrorAttributeUnsupported).cast(),
+            ) as CFTypeRef)
+        };
+        let values = WindowAttributes::decode([
+            CFString::from_static_string(kAXWindowRole).as_CFType(),
+            unsupported.clone(),
+            position,
+            dimensions,
+            CFBoolean::false_value().as_CFType(),
+            unsupported,
+        ]);
+        assert_eq!(values.role.unwrap(), kAXWindowRole);
+        assert!(values.subrole.is_none());
+        assert_eq!(values.rect, Some(Rect::new(-52.0, 41.0, 640.0, 480.0)));
+        assert_eq!(values.minimized, Some(false));
+        assert_eq!(values.fullscreen, None);
     }
 
     #[test]
@@ -887,72 +878,19 @@ mod tests {
     }
 
     #[test]
-    fn native_rects_resolve_to_the_display_with_the_largest_overlap() {
-        let frames = [
-            Rect::new(0.0, 0.0, 1000.0, 800.0),
-            Rect::new(1000.0, 0.0, 1200.0, 900.0),
-        ];
-        let space = CoordinateSpace::from_screen_frames(&frames).unwrap();
-        let screens = [
-            panes_platform::ScreenInfo {
-                id: ScreenId(1),
-                name: "First".to_owned(),
-                frame: frames[0],
-                work_area: frames[0],
-            },
-            panes_platform::ScreenInfo {
-                id: ScreenId(2),
-                name: "Second".to_owned(),
-                frame: frames[1],
-                work_area: frames[1],
-            },
-        ];
-
-        let first = space.panes_rect_to_native(Rect::new(500.0, 0.0, 500.0, 800.0));
-        let second = space.panes_rect_to_native(Rect::new(1000.0, 0.0, 600.0, 900.0));
-
+    fn destination_uses_work_area_overlap_and_falls_back_offscreen() {
+        let screens = [ScreenInfo {
+            id: panes_platform::ScreenId(1),
+            name: String::new(),
+            frame: Rect::new(0.0, 0.0, 1000.0, 800.0),
+            work_area: Rect::new(0.0, 0.0, 1000.0, 760.0),
+        }];
+        let requested = Rect::new(500.0, 0.0, 500.0, 800.0);
         assert_eq!(
-            screen_id_for_native_rect(space, first, &screens),
-            Some(ScreenId(1))
+            destination_work_area(requested, &screens),
+            screens[0].work_area
         );
-        assert_eq!(
-            screen_id_for_native_rect(space, second, &screens),
-            Some(ScreenId(2))
-        );
-    }
-
-    #[test]
-    fn constrained_windows_anchor_to_the_matching_half_edge() {
-        let work_area = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let actual = Rect::new(200.0, 100.0, 600.0, 800.0);
-
-        let left = align_constrained_rect(actual, Rect::new(0.0, 0.0, 500.0, 800.0), work_area);
-        let right = align_constrained_rect(actual, Rect::new(500.0, 0.0, 500.0, 800.0), work_area);
-
-        assert_eq!(left, Rect::new(0.0, 0.0, 600.0, 800.0));
-        assert_eq!(right, Rect::new(400.0, 0.0, 600.0, 800.0));
-    }
-
-    #[test]
-    fn fixed_size_move_uses_the_requested_position() {
-        let work_area = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let actual = Rect::new(100.0, 100.0, 200.0, 100.0);
-        let target = Rect::new(800.0, 100.0, 200.0, 100.0);
-
-        assert_eq!(
-            align_constrained_rect(actual, target, work_area),
-            Rect::new(800.0, 100.0, 200.0, 100.0)
-        );
-    }
-
-    #[test]
-    fn oversized_constrained_windows_anchor_at_the_destination_work_area_start() {
-        let work_area = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let actual = Rect::new(-500.0, 0.0, 1200.0, 100.0);
-
-        assert_eq!(
-            align_constrained_rect(actual, Rect::new(0.0, 0.0, 500.0, 800.0), work_area),
-            Rect::new(0.0, 350.0, 1200.0, 100.0)
-        );
+        let outside = requested.with_origin(-600.0, 0.0);
+        assert_eq!(destination_work_area(outside, &screens), outside);
     }
 }

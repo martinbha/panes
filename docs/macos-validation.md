@@ -14,15 +14,23 @@ real application windows, and physical displays.
 2. Quit any running Panes process, then run `tccutil reset Accessibility`.
 3. Start the app with `cargo run -p panes-app` and confirm the system asks for
    Accessibility permission once.
-4. Confirm the tray shows **Grant Accessibility Permission…** while access is
-   missing. Use it to open System Settings → Privacy & Security →
-   Accessibility, then grant access.
-5. Confirm the tray changes to **Accessibility Permission Granted** without a
-   restart and that subsequent commands do not repeat the system prompt.
+4. Choose **Settings…** from the tray and confirm **Launch at login** and
+   **Accessibility** appear under **General**. Click **Open System Settings**
+   and grant access in Privacy & Security → Accessibility.
+5. Confirm the Accessibility message updates without a restart and that
+   subsequent commands do not repeat the system prompt.
 6. Rebuilt dev binaries can silently lose trust; re-grant if commands stop
    working.
 7. Confirm the panes tray icon also includes command submenus and Quit.
-8. Use a normal resizable app window (e.g. TextEdit, Safari) as the target.
+8. Open **Shortcuts** and record a new shortcut for Left Half. Check the tray and
+   Guide, then restart and verify the shortcut still works. Try assigning it to another command
+   and verify the conflict is reported. Clear it and restore the default.
+9. Start recording Left Half, cancel with Escape, and immediately select Center
+   Half. Press the Left Half shortcut and verify a conflict appears. Cancel any
+   recording and confirm the shortcut moves a window normally.
+10. Clear Top Left, then record its default Control+Option+U. Confirm **Reset**
+    becomes disabled and the `top-left` override is absent from the configuration.
+11. Use a normal resizable app window (e.g. TextEdit, Safari) as the target.
 
 For every command, verify both invocation paths at least once per session:
 the default hotkey and the tray menu item must behave identically.
