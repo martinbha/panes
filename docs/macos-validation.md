@@ -25,7 +25,12 @@ real application windows, and physical displays.
 8. Open **Shortcuts** and record a new shortcut for Left Half. Check the tray and
    Guide, then restart and verify the shortcut still works. Try assigning it to another command
    and verify the conflict is reported. Clear it and restore the default.
-9. Use a normal resizable app window (e.g. TextEdit, Safari) as the target.
+9. Start recording Left Half, cancel with Escape, and immediately select Center
+   Half. Press the Left Half shortcut and verify a conflict appears. Cancel any
+   recording and confirm the shortcut moves a window normally.
+10. Clear Top Left, then record its default Control+Option+U. Confirm **Reset**
+    becomes disabled and the `top-left` override is absent from the configuration.
+11. Use a normal resizable app window (e.g. TextEdit, Safari) as the target.
 
 For every command, verify both invocation paths at least once per session:
 the default hotkey and the tray menu item must behave identically.
