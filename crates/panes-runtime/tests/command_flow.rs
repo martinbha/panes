@@ -207,6 +207,49 @@ fn repeated_execution_iterates_layout_but_applies_one_frame_change() {
 }
 
 #[test]
+fn bursts_match_individual_presses_across_display_wraps_and_resize_limits() {
+    for &command in Command::ALL {
+        if command == Command::Restore {
+            continue;
+        }
+        for display_count in [1, 3] {
+            let mut desktop = FakePlatform::new();
+            desktop.screens = (0..display_count)
+                .map(|index| {
+                    let mut display = screen(index + 1, index as f64 * 1000.0);
+                    if matches!(command, Command::MoveUp | Command::MoveDown) {
+                        display.frame = display.frame.with_origin(0.0, index as f64 * 800.0);
+                        display.work_area = display.frame;
+                    }
+                    display
+                })
+                .collect();
+            let mut sequential = CommandExecutor::with_default_config(FakePlatform {
+                screens: desktop.screens.clone(),
+                ..FakePlatform::new()
+            });
+            let mut batched = CommandExecutor::with_default_config(desktop);
+            for presses in [1, 2, 3, 8, 65] {
+                for _ in 0..presses {
+                    let step = sequential.execute(keyboard(command)).unwrap();
+                    sequential.platform_mut().front_window = Some(window(step.applied_rect));
+                }
+                let result = batched
+                    .execute_repeated(keyboard(command), presses)
+                    .unwrap();
+                batched.platform_mut().front_window = Some(window(result.applied_rect));
+                let last = |executor: &CommandExecutor<FakePlatform>| {
+                    let record = executor.history().last_command(WINDOW_ID).unwrap();
+                    (record.command, record.requested_rect)
+                };
+                assert_eq!(last(&batched), last(&sequential), "{command:?} x{presses}");
+            }
+            assert_eq!(batched.platform().set_calls.borrow().len(), 5);
+        }
+    }
+}
+
+#[test]
 fn zero_repeats_executes_once() {
     let mut executor = CommandExecutor::with_default_config(FakePlatform::new());
 
