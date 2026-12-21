@@ -834,12 +834,11 @@ fn ax_error(context: &'static str, error: AXError) -> PlatformError {
 mod tests {
     use super::*;
 
-    #[test]
-    fn batched_geometry_requires_position_then_size() {
+    fn geometry_values() -> (CFType, CFType) {
         let point = CGPoint::new(-52.0, 41.0);
         let size = CGSize::new(640.0, 480.0);
         // SAFETY: Each pointer matches its AXValue type and Create returns owned objects.
-        let (position, dimensions) = unsafe {
+        unsafe {
             (
                 CFType::wrap_under_create_rule(AXValueCreate(
                     kAXValueTypeCGPoint,
@@ -850,12 +849,42 @@ mod tests {
                     std::ptr::from_ref(&size).cast(),
                 ) as CFTypeRef),
             )
-        };
+        }
+    }
+
+    #[test]
+    fn batched_geometry_requires_position_then_size() {
+        let (position, dimensions) = geometry_values();
         assert_eq!(
             decode_rect(position.clone(), dimensions.clone()).unwrap(),
             Rect::new(-52.0, 41.0, 640.0, 480.0)
         );
         assert!(decode_rect(dimensions, position).is_err());
+    }
+
+    #[test]
+    fn missing_batch_entries_leave_other_window_attributes_intact() {
+        let (position, dimensions) = geometry_values();
+        // SAFETY: AXValueCreate copies the AXError and returns an owned value.
+        let unsupported = unsafe {
+            CFType::wrap_under_create_rule(AXValueCreate(
+                accessibility_sys::kAXValueTypeAXError,
+                std::ptr::from_ref(&kAXErrorAttributeUnsupported).cast(),
+            ) as CFTypeRef)
+        };
+        let values = WindowAttributes::decode([
+            CFString::from_static_string(kAXWindowRole).as_CFType(),
+            unsupported.clone(),
+            position,
+            dimensions,
+            CFBoolean::false_value().as_CFType(),
+            unsupported,
+        ]);
+        assert_eq!(values.role.unwrap(), kAXWindowRole);
+        assert!(values.subrole.is_none());
+        assert_eq!(values.rect, Some(Rect::new(-52.0, 41.0, 640.0, 480.0)));
+        assert_eq!(values.minimized, Some(false));
+        assert_eq!(values.fullscreen, None);
     }
 
     #[test]
