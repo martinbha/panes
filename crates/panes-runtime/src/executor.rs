@@ -7,6 +7,7 @@ use panes_core::{
 };
 use panes_platform::{
     CommandInvocation, NativePlatform, PlatformError, ScreenId, ScreenInfo, WindowInfo,
+    screen_with_largest_window_overlap,
 };
 
 pub type CommandExecutionResult<T> = Result<T, CommandExecutionError>;
@@ -377,25 +378,6 @@ fn validate_window(window: &WindowInfo) -> CommandExecutionResult<()> {
     }
 
     Ok(())
-}
-
-fn screen_with_largest_window_overlap(
-    window_rect: Rect,
-    screens: &[ScreenInfo],
-) -> Option<&ScreenInfo> {
-    screens
-        .iter()
-        .filter_map(|screen| {
-            window_rect
-                .intersection(screen.frame)
-                .map(|intersection| (screen, intersection.area()))
-        })
-        .min_by(|(left_screen, left_area), (right_screen, right_area)| {
-            right_area
-                .total_cmp(left_area)
-                .then_with(|| left_screen.id.0.cmp(&right_screen.id.0))
-        })
-        .map(|(screen, _)| screen)
 }
 
 fn screen_containing_point(

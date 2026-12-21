@@ -29,6 +29,27 @@ pub struct ScreenInfo {
     pub work_area: Rect,
 }
 
+/// Select by frame overlap, using the lowest screen ID to resolve equal areas.
+#[must_use]
+pub fn screen_with_largest_window_overlap(
+    window_rect: Rect,
+    screens: &[ScreenInfo],
+) -> Option<&ScreenInfo> {
+    screens
+        .iter()
+        .filter_map(|screen| {
+            window_rect
+                .intersection(screen.frame)
+                .map(|intersection| (screen, intersection.area()))
+        })
+        .min_by(|(left_screen, left_area), (right_screen, right_area)| {
+            right_area
+                .total_cmp(left_area)
+                .then_with(|| left_screen.id.0.cmp(&right_screen.id.0))
+        })
+        .map(|(screen, _)| screen)
+}
+
 /// A native window snapshot whose [`Self::rect`] is in panes coordinates.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowInfo {
@@ -819,6 +840,18 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn constrained_windows_anchor_to_the_matching_half_edge() {
+        let work_area = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let actual = Rect::new(200.0, 100.0, 600.0, 800.0);
+
+        let left = align_constrained_rect(actual, Rect::new(0.0, 0.0, 500.0, 800.0), work_area);
+        let right = align_constrained_rect(actual, Rect::new(500.0, 0.0, 500.0, 800.0), work_area);
+
+        assert_eq!(left, Rect::new(0.0, 0.0, 600.0, 800.0));
+        assert_eq!(right, Rect::new(400.0, 0.0, 600.0, 800.0));
     }
 
     #[test]

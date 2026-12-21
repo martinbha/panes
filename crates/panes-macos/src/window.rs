@@ -30,7 +30,8 @@ use core_graphics::geometry::{CGPoint, CGSize};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use panes_core::{RecentWindows, Rect, WindowId};
 use panes_platform::{
-    CoordinateSpace, PlatformError, PlatformResult, ScreenId, WindowInfo, align_constrained_rect,
+    CoordinateSpace, PlatformError, PlatformResult, ScreenInfo, WindowInfo, align_constrained_rect,
+    screen_with_largest_window_overlap,
 };
 
 use crate::accessibility_authorization;
@@ -157,7 +158,7 @@ pub(crate) fn set_window_rect_in(
     window_id: WindowId,
     rect: Rect,
     space: CoordinateSpace,
-    screens: &[panes_platform::ScreenInfo],
+    screens: &[ScreenInfo],
     observed: Option<&WindowInfo>,
 ) -> PlatformResult<Rect> {
     ensure_accessibility_permission()?;
@@ -170,14 +171,13 @@ pub(crate) fn set_window_rect_in(
         Some(info) => (space.panes_rect_to_native(info.rect), info.is_resizable),
         None => (native_window_rect(&window)?, is_size_settable(&window)),
     };
-    let destination_work_area = destination_work_area(space, requested_native_rect, screens);
-    let moved_across_displays = screen_id_for_native_rect(space, current_native_rect, screens)
-        .zip(screen_id_for_native_rect(
-            space,
-            requested_native_rect,
-            screens,
-        ))
-        .is_some_and(|(source, destination)| source != destination);
+    let destination_work_area = space.panes_rect_to_native(destination_work_area(rect, screens));
+    let moved_across_displays = can_resize && screens.len() > 1 && {
+        let current = space.native_rect_to_panes(current_native_rect);
+        screen_with_largest_window_overlap(current, screens)
+            .zip(screen_with_largest_window_overlap(rect, screens))
+            .is_some_and(|(source, destination)| source.id != destination.id)
+    };
 
     let _write = FRAME_WRITE
         .lock()
@@ -306,47 +306,17 @@ fn remember_first_error(first_error: &mut Option<PlatformError>, result: Platfor
     }
 }
 
-fn destination_work_area(
-    space: CoordinateSpace,
-    requested_native_rect: Rect,
-    screens: &[panes_platform::ScreenInfo],
-) -> Rect {
-    let requested_panes_rect = space.native_rect_to_panes(requested_native_rect);
-
+fn destination_work_area(requested: Rect, screens: &[ScreenInfo]) -> Rect {
     screens
         .iter()
         .filter_map(|screen| {
             screen
                 .work_area
-                .intersection(requested_panes_rect)
+                .intersection(requested)
                 .map(|overlap| (screen.work_area, overlap.area()))
         })
         .max_by(|(_, left_area), (_, right_area)| left_area.total_cmp(right_area))
-        .map(|(work_area, _)| space.panes_rect_to_native(work_area))
-        .unwrap_or(requested_native_rect)
-}
-
-fn screen_id_for_native_rect(
-    space: CoordinateSpace,
-    native_rect: Rect,
-    screens: &[panes_platform::ScreenInfo],
-) -> Option<ScreenId> {
-    let rect = space.native_rect_to_panes(native_rect);
-
-    screens
-        .iter()
-        .filter_map(|screen| {
-            screen
-                .frame
-                .intersection(rect)
-                .map(|overlap| (screen.id, overlap.area()))
-        })
-        .max_by(|(left_id, left_area), (right_id, right_area)| {
-            left_area
-                .total_cmp(right_area)
-                .then_with(|| right_id.0.cmp(&left_id.0))
-        })
-        .map(|(id, _)| id)
+        .map_or(requested, |(work_area, _)| work_area)
 }
 
 fn positions_match(left: Rect, right: Rect) -> bool {
@@ -901,72 +871,19 @@ mod tests {
     }
 
     #[test]
-    fn native_rects_resolve_to_the_display_with_the_largest_overlap() {
-        let frames = [
-            Rect::new(0.0, 0.0, 1000.0, 800.0),
-            Rect::new(1000.0, 0.0, 1200.0, 900.0),
-        ];
-        let space = CoordinateSpace::from_primary_frame(frames[0]);
-        let screens = [
-            panes_platform::ScreenInfo {
-                id: ScreenId(1),
-                name: "First".to_owned(),
-                frame: frames[0],
-                work_area: frames[0],
-            },
-            panes_platform::ScreenInfo {
-                id: ScreenId(2),
-                name: "Second".to_owned(),
-                frame: frames[1],
-                work_area: frames[1],
-            },
-        ];
-
-        let first = space.panes_rect_to_native(Rect::new(500.0, 0.0, 500.0, 800.0));
-        let second = space.panes_rect_to_native(Rect::new(1000.0, 0.0, 600.0, 900.0));
-
+    fn destination_uses_work_area_overlap_and_falls_back_offscreen() {
+        let screens = [ScreenInfo {
+            id: panes_platform::ScreenId(1),
+            name: String::new(),
+            frame: Rect::new(0.0, 0.0, 1000.0, 800.0),
+            work_area: Rect::new(0.0, 0.0, 1000.0, 760.0),
+        }];
+        let requested = Rect::new(500.0, 0.0, 500.0, 800.0);
         assert_eq!(
-            screen_id_for_native_rect(space, first, &screens),
-            Some(ScreenId(1))
+            destination_work_area(requested, &screens),
+            screens[0].work_area
         );
-        assert_eq!(
-            screen_id_for_native_rect(space, second, &screens),
-            Some(ScreenId(2))
-        );
-    }
-
-    #[test]
-    fn constrained_windows_anchor_to_the_matching_half_edge() {
-        let work_area = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let actual = Rect::new(200.0, 100.0, 600.0, 800.0);
-
-        let left = align_constrained_rect(actual, Rect::new(0.0, 0.0, 500.0, 800.0), work_area);
-        let right = align_constrained_rect(actual, Rect::new(500.0, 0.0, 500.0, 800.0), work_area);
-
-        assert_eq!(left, Rect::new(0.0, 0.0, 600.0, 800.0));
-        assert_eq!(right, Rect::new(400.0, 0.0, 600.0, 800.0));
-    }
-
-    #[test]
-    fn fixed_size_move_uses_the_requested_position() {
-        let work_area = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let actual = Rect::new(100.0, 100.0, 200.0, 100.0);
-        let target = Rect::new(800.0, 100.0, 200.0, 100.0);
-
-        assert_eq!(
-            align_constrained_rect(actual, target, work_area),
-            Rect::new(800.0, 100.0, 200.0, 100.0)
-        );
-    }
-
-    #[test]
-    fn oversized_constrained_windows_anchor_at_the_destination_work_area_start() {
-        let work_area = Rect::new(0.0, 0.0, 1000.0, 800.0);
-        let actual = Rect::new(-500.0, 0.0, 1200.0, 100.0);
-
-        assert_eq!(
-            align_constrained_rect(actual, Rect::new(0.0, 0.0, 500.0, 800.0), work_area),
-            Rect::new(0.0, 350.0, 1200.0, 100.0)
-        );
+        let outside = requested.with_origin(-600.0, 0.0);
+        assert_eq!(destination_work_area(outside, &screens), outside);
     }
 }
