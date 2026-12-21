@@ -107,14 +107,11 @@ impl NativePlatform for WindowsPlatform {
     }
 
     fn screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
-        let screens = native_screens()?;
-        let space = coordinate_space_for(&screens)?;
-        self.coordinate_space.replace(Some(space));
+        self.read_screens(true)
+    }
 
-        Ok(screens
-            .into_iter()
-            .map(|screen| screen.into_panes_space(space))
-            .collect())
+    fn command_screens(&self) -> PlatformResult<Vec<ScreenInfo>> {
+        self.read_screens(false)
     }
 
     fn front_window(&self) -> PlatformResult<Option<WindowInfo>> {
@@ -247,12 +244,18 @@ impl WindowsPlatform {
         )))
     }
 
+    fn read_screens(&self, include_names: bool) -> PlatformResult<Vec<ScreenInfo>> {
+        let (space, screens) = native_screens(include_names)?;
+        self.coordinate_space.replace(Some(space));
+        Ok(screens)
+    }
+
     fn coordinate_space(&self) -> PlatformResult<CoordinateSpace> {
         if let Some(space) = *self.coordinate_space.borrow() {
             return Ok(space);
         }
 
-        let space = coordinate_space()?;
+        let (space, _) = native_screens(false)?;
         self.coordinate_space.replace(Some(space));
         Ok(space)
     }
@@ -432,31 +435,17 @@ fn panes_icon() -> PlatformResult<Icon> {
 
 #[derive(Default)]
 struct MonitorCollector {
-    screens: Vec<NativeScreenInfo>,
+    include_names: bool,
+    space: Option<CoordinateSpace>,
+    screens: Vec<ScreenInfo>,
     error: Option<PlatformError>,
 }
 
-struct NativeScreenInfo {
-    id: ScreenId,
-    name: String,
-    frame: Rect,
-    work_area: Rect,
-    is_primary: bool,
-}
-
-impl NativeScreenInfo {
-    fn into_panes_space(self, space: CoordinateSpace) -> ScreenInfo {
-        ScreenInfo {
-            id: self.id,
-            name: self.name,
-            frame: space.native_rect_to_panes(self.frame),
-            work_area: space.native_rect_to_panes(self.work_area),
-        }
-    }
-}
-
-fn native_screens() -> PlatformResult<Vec<NativeScreenInfo>> {
-    let mut collector = MonitorCollector::default();
+fn native_screens(include_names: bool) -> PlatformResult<(CoordinateSpace, Vec<ScreenInfo>)> {
+    let mut collector = MonitorCollector {
+        include_names,
+        ..MonitorCollector::default()
+    };
     // SAFETY: the callback receives the valid pointer to `collector` for the duration of this
     // synchronous enumeration, and does not retain it.
     let result = unsafe {
@@ -481,21 +470,15 @@ fn native_screens() -> PlatformResult<Vec<NativeScreenInfo>> {
         return Err(PlatformError::NotFound("no Windows monitors found"));
     }
 
-    Ok(collector.screens)
-}
-
-fn coordinate_space() -> PlatformResult<CoordinateSpace> {
-    let screens = native_screens()?;
-    coordinate_space_for(&screens)
-}
-
-fn coordinate_space_for(screens: &[NativeScreenInfo]) -> PlatformResult<CoordinateSpace> {
-    let primary = screens
-        .iter()
-        .find(|screen| screen.is_primary)
+    // The primary monitor can appear anywhere in the enumeration.
+    let space = collector
+        .space
         .ok_or(PlatformError::NotFound("Windows primary monitor not found"))?;
-
-    Ok(CoordinateSpace::from_primary_frame(primary.frame))
+    for screen in &mut collector.screens {
+        screen.frame = space.native_rect_to_panes(screen.frame);
+        screen.work_area = space.native_rect_to_panes(screen.work_area);
+    }
+    Ok((space, collector.screens))
 }
 
 fn destination_work_area(space: CoordinateSpace, rect: Rect) -> PlatformResult<Rect> {
@@ -521,19 +504,7 @@ fn destination_work_area(space: CoordinateSpace, rect: Rect) -> PlatformResult<R
         ));
     }
 
-    let mut info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..MONITORINFO::default()
-    };
-    // SAFETY: `info` has the required cbSize and writable storage for the
-    // monitor returned immediately above.
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut info).as_bool() } {
-        return Err(native_error(
-            "failed to read Windows destination monitor",
-            windows::core::Error::from_win32(),
-        ));
-    }
-
+    let info = monitor_info(monitor, false)?.monitorInfo;
     Ok(space.native_rect_to_panes(rect_from_win32(info.rcWork)))
 }
 
@@ -549,24 +520,46 @@ unsafe extern "system" fn collect_monitor(
     _clip_rect: *mut RECT,
     data: LPARAM,
 ) -> BOOL {
-    // SAFETY: `data` is created from a unique mutable reference in `screens` and the callback is
-    // invoked synchronously by EnumDisplayMonitors.
+    // SAFETY: EnumDisplayMonitors passes the unique collector pointer synchronously.
     let collector = unsafe { &mut *(data.0 as *mut MonitorCollector) };
-    match native_screen_info(monitor) {
-        Ok(screen) => {
-            collector.screens.push(screen);
-            true.into()
-        }
+    let info = match monitor_info(monitor, collector.include_names) {
+        Ok(info) => info,
         Err(error) => {
             collector.error = Some(error);
-            false.into()
+            return false.into();
         }
+    };
+    let frame = rect_from_win32(info.monitorInfo.rcMonitor);
+    if info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0 {
+        collector.space = Some(CoordinateSpace::from_primary_frame(frame));
     }
+    let name = if collector.include_names {
+        let end = info
+            .szDevice
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(info.szDevice.len());
+        String::from_utf16_lossy(&info.szDevice[..end])
+    } else {
+        String::new()
+    };
+    collector.screens.push(ScreenInfo {
+        id: ScreenId(monitor.0 as usize as u64),
+        name,
+        frame,
+        work_area: rect_from_win32(info.monitorInfo.rcWork),
+    });
+    true.into()
 }
 
-fn native_screen_info(monitor: HMONITOR) -> PlatformResult<NativeScreenInfo> {
+fn monitor_info(monitor: HMONITOR, include_name: bool) -> PlatformResult<MONITORINFOEXW> {
     let mut info = MONITORINFOEXW::default();
-    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    // GetMonitorInfoW uses cbSize to decide whether to retrieve the device name.
+    info.monitorInfo.cbSize = if include_name {
+        size_of::<MONITORINFOEXW>() as u32
+    } else {
+        size_of::<MONITORINFO>() as u32
+    };
     // SAFETY: `info` has the required cbSize and is valid writable storage for GetMonitorInfoW.
     if !unsafe {
         GetMonitorInfoW(
@@ -582,20 +575,7 @@ fn native_screen_info(monitor: HMONITOR) -> PlatformResult<NativeScreenInfo> {
         ));
     }
 
-    let device_name_end = info
-        .szDevice
-        .iter()
-        .position(|character| *character == 0)
-        .unwrap_or(info.szDevice.len());
-    let name = String::from_utf16_lossy(&info.szDevice[..device_name_end]);
-
-    Ok(NativeScreenInfo {
-        id: ScreenId(monitor.0 as usize as u64),
-        name,
-        frame: rect_from_win32(info.monitorInfo.rcMonitor),
-        work_area: rect_from_win32(info.monitorInfo.rcWork),
-        is_primary: info.monitorInfo.dwFlags & MONITORINFOF_PRIMARY != 0,
-    })
+    Ok(info)
 }
 
 fn window_info(
@@ -663,18 +643,7 @@ fn is_fullscreen_window(window: HWND, window_rect: RECT) -> bool {
         return false;
     }
 
-    let mut monitor_info = MONITORINFO {
-        cbSize: size_of::<MONITORINFO>() as u32,
-        ..MONITORINFO::default()
-    };
-    if !unsafe { GetMonitorInfoW(monitor, &raw mut monitor_info).as_bool() } {
-        return false;
-    }
-
-    window_rect.left == monitor_info.rcMonitor.left
-        && window_rect.top == monitor_info.rcMonitor.top
-        && window_rect.right == monitor_info.rcMonitor.right
-        && window_rect.bottom == monitor_info.rcMonitor.bottom
+    monitor_info(monitor, false).is_ok_and(|info| info.monitorInfo.rcMonitor == window_rect)
 }
 
 // Read fresh bounds and both style words together, including when
