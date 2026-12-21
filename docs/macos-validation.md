@@ -111,14 +111,17 @@ Panes, and validate the resolved settings.
 
 ## Launch at Login
 
-Run these checks from a bundled `Panes.app` on macOS 13 or later. A bare
-development executable is expected to show the control as unavailable.
+Run these checks on macOS 13 or later. Install the ad-hoc signed `Panes.app`
+from the DMG in Applications and open **Settings → General**. Use a fresh
+account for the first-registration check.
 
 | Scenario | Expected result | Pass |
 | --- | --- | --- |
-| Enable from the tray, then sign out and back in | Panes starts and the tray checkbox remains selected | ☐ |
-| Disable from the tray, then sign out and back in | Panes does not start and the checkbox remains clear | ☐ |
-| macOS reports approval required | Tray identifies the approval state; enabling Panes in System Settings activates it | ☐ |
+| Open Settings before ever registering Panes | Launch at login is off and the switch is usable | ☐ |
+| Enable the switch, then sign out and back in | Panes starts once and the switch remains on | ☐ |
+| Disable the switch, then sign out and back in | Panes does not start and the switch remains off on manual launch | ☐ |
+| macOS requires approval | Settings directs you to Login Items and refreshes when you return | ☐ |
+| Run the standalone executable outside the app bundle | The switch is unavailable and the hint explains how to open Panes.app | ☐ |
 | Move or replace `Panes.app`, then launch it manually | Saved preference is reconciled without a crash or duplicate item | ☐ |
 
 ## Unsupported Windows
