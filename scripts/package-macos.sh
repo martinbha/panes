@@ -9,23 +9,9 @@ fi
 
 root_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 dist_dir="${PANES_DIST_DIR:-"$root_dir/dist"}"
-version="$(sed -n 's/^version = "\([^"]*\)"/\1/p' "$root_dir/Cargo.toml" | head -n 1)"
-
-if [[ -z "$version" ]]; then
-    echo "error: could not determine the workspace version" >&2
-    exit 1
-fi
-
-case "$(uname -m)" in
-    arm64) architecture="arm64" ;;
-    x86_64) architecture="x86_64" ;;
-    *)
-        echo "error: unsupported macOS architecture: $(uname -m)" >&2
-        exit 1
-        ;;
-esac
-
-PANES_DIST_DIR="$dist_dir" "$root_dir/scripts/bundle-macos.sh"
+architecture="${1:-$(uname -m)}"
+PANES_DIST_DIR="$dist_dir" "$root_dir/scripts/bundle-macos.sh" "$architecture"
+version="$(plutil -extract CFBundleShortVersionString raw "$dist_dir/Panes.app/Contents/Info.plist")"
 
 archive="$dist_dir/panes-v$version-macos-$architecture.zip"
 rm -f "$archive"

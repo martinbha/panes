@@ -20,11 +20,19 @@ if [[ -z "$version" ]]; then
     exit 1
 fi
 
-cargo build --manifest-path "$root_dir/Cargo.toml" --package panes-app --release --target-dir "$target_dir"
+architecture="${1:-$(uname -m)}"
+case "$architecture" in
+    arm64) target=aarch64-apple-darwin ;;
+    x86_64) target=x86_64-apple-darwin ;;
+    *) echo "Usage: $0 [arm64|x86_64]" >&2; exit 1 ;;
+esac
 
-binary="$target_dir/release/panes"
-if [[ ! -x "$binary" ]]; then
-    echo "error: expected release binary at $binary" >&2
+MACOSX_DEPLOYMENT_TARGET=13.0 cargo build --locked --manifest-path "$root_dir/Cargo.toml" \
+    --package panes-app --release --target "$target" --target-dir "$target_dir"
+
+binary="$target_dir/$target/release/panes"
+if [[ ! -x "$binary" || "$(lipo -archs "$binary")" != "$architecture" ]]; then
+    echo "error: expected a single $architecture executable at $binary" >&2
     exit 1
 fi
 
