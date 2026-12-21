@@ -9,7 +9,6 @@ use std::{
 };
 
 mod accessibility_authorization;
-mod coordinates;
 mod launch_at_login;
 mod screen;
 mod window;

@@ -1,3 +1,4 @@
+#[cfg(any(target_os = "windows", test))]
 mod coordinates;
 
 #[cfg(target_os = "windows")]

@@ -29,9 +29,11 @@ use core_foundation::{
 use core_graphics::geometry::{CGPoint, CGSize};
 use objc2_app_kit::{NSRunningApplication, NSWorkspace};
 use panes_core::{RecentWindows, Rect, WindowId};
-use panes_platform::{PlatformError, PlatformResult, ScreenId, WindowInfo, align_constrained_rect};
+use panes_platform::{
+    CoordinateSpace, PlatformError, PlatformResult, ScreenId, WindowInfo, align_constrained_rect,
+};
 
-use crate::{accessibility_authorization, coordinates::CoordinateSpace};
+use crate::accessibility_authorization;
 
 const AX_ENHANCED_USER_INTERFACE_ATTRIBUTE: &str = "AXEnhancedUserInterface";
 const AX_FULL_SCREEN_ATTRIBUTE: &str = "AXFullScreen";
@@ -904,7 +906,7 @@ mod tests {
             Rect::new(0.0, 0.0, 1000.0, 800.0),
             Rect::new(1000.0, 0.0, 1200.0, 900.0),
         ];
-        let space = CoordinateSpace::from_screen_frames(&frames).unwrap();
+        let space = CoordinateSpace::from_primary_frame(frames[0]);
         let screens = [
             panes_platform::ScreenInfo {
                 id: ScreenId(1),

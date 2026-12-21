@@ -14,6 +14,9 @@ use std::collections::{HashMap, VecDeque};
 
 use panes_core::{Command, Point, Rect, WindowId};
 
+mod coordinates;
+pub use coordinates::CoordinateSpace;
+
 #[derive(Debug, Clone, Copy, Eq, PartialEq, Hash)]
 pub struct ScreenId(pub u64);
 

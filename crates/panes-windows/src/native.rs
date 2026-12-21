@@ -43,7 +43,8 @@ use windows::{
     core::BOOL,
 };
 
-use crate::coordinates::{CoordinateSpace, frame_changes, rect_from_edges, rounded_i32};
+use crate::coordinates::{frame_changes, rect_from_edges, rounded_i32};
+use panes_platform::CoordinateSpace;
 
 const QUIT_MENU_ID: &str = "panes.quit";
 const LAUNCH_AT_LOGIN_MENU_ID: &str = "panes.launch-at-login";

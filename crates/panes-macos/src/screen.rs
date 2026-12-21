@@ -6,11 +6,8 @@ use objc2::MainThreadMarker;
 use objc2_app_kit::NSScreen;
 use objc2_foundation::{NSRect, NSUInteger};
 use panes_core::{Point, Rect};
-use panes_platform::{PlatformError, PlatformResult, ScreenId, ScreenInfo};
+use panes_platform::{CoordinateSpace, PlatformError, PlatformResult, ScreenId, ScreenInfo};
 
-use crate::coordinates::CoordinateSpace;
-
-#[derive(Clone)]
 pub(crate) struct DesktopSnapshot {
     pub(crate) screens: Vec<ScreenInfo>,
     pub(crate) coordinate_space: CoordinateSpace,
@@ -36,12 +33,11 @@ pub(crate) fn desktop_snapshot() -> PlatformResult<DesktopSnapshot> {
         dispatch2::DispatchQueue::main().exec_sync(|| result = read_screens());
         result?
     };
-    if screens.is_empty() {
-        return Err(PlatformError::NotFound("no macOS screens found"));
-    }
-    let frames: Vec<_> = screens.iter().map(|screen| screen.frame).collect();
-    let coordinate_space = CoordinateSpace::from_screen_frames(&frames)
+    // NSScreen always lists the primary display first.
+    let primary = screens
+        .first()
         .ok_or(PlatformError::NotFound("no macOS screens found"))?;
+    let coordinate_space = CoordinateSpace::from_primary_frame(primary.frame);
 
     Ok(DesktopSnapshot {
         screens,
