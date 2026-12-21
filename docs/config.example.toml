@@ -10,7 +10,7 @@
 # are caught instead of silently ignored.
 
 [general]
-# Keep Panes running after you sign in. The tray's Launch at Login checkbox
+# Keep Panes running after you sign in. Launch at login in Settings
 # updates this preference and the operating-system registration together.
 launch-at-login = false
 
@@ -28,6 +28,7 @@ almost-maximize-height = 0.9
 resize-step = 30.0
 
 [hotkeys]
+# Settings saves shortcut changes here. Restoring a default removes its override.
 # Rebind any command by its id. Run `panes --runtime-summary` for counts, or
 # see crates/panes-core/src/command.rs for the full id list. An empty string
 # removes the binding.
