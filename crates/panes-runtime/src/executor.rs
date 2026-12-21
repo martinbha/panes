@@ -77,13 +77,8 @@ impl<P: NativePlatform> CommandExecutor<P> {
         self.execute_repeated(invocation, 1)
     }
 
-    /// Executes `invocation` as if it were invoked `repeats` times in a row,
-    /// but applies only one native frame change. The layout math is iterated
-    /// in memory, so the result is exactly what `repeats` sequential
-    /// executions would produce — this lets hotkey presses that queued up
-    /// while an earlier command was executing collapse into a single
-    /// synchronous window update. `Restore` is idempotent against history and
-    /// always runs once.
+    /// Resolve a burst of presses against a single desktop snapshot and
+    /// apply just the final frame. Restore always runs once.
     pub fn execute_repeated(
         &mut self,
         invocation: CommandInvocation,
@@ -139,40 +134,50 @@ impl<P: NativePlatform> CommandExecutor<P> {
             }
             fit_rect_to_work_area(restore_rect, screen.work_area)
         } else {
-            let mut rect = matching_record
-                .filter(|record| record.command == invocation.command)
-                .map_or(window.rect, |record| record.requested_rect);
-            let mut previous_command = matching_record.map(|record| {
-                let previous_rect = if record.command == invocation.command {
-                    record.requested_rect
-                } else {
-                    record.rect
-                };
-                (record.command, previous_rect)
-            });
+            let command = invocation.command;
+            let repeats = repeats.max(1);
+            let continuing = matching_record.filter(|record| record.command == command);
+            let mut rect = continuing.map_or(window.rect, |record| record.requested_rect);
 
-            for _ in 0..repeats.max(1) {
-                let mut layout_command = invocation.command;
-                if navigates_between_screens(invocation.command)
-                    && repeats_command(previous_command, rect, invocation.command)
-                {
-                    if let Some(next) = next_screen(screen, &screens, invocation.command) {
-                        screen = next;
-                        layout_command = destination_edge_command(invocation.command);
+            // The first press reaches the requested edge unless already
+            // there. Each subsequent pair crosses a display and traverses it.
+            if let Some(entry_edge) = destination_edge_command(command) {
+                let first_crossing = if continuing.is_some() { 0 } else { 1 };
+                for press in (first_crossing..repeats).step_by(2) {
+                    let Some(next) = next_screen(screen, &screens, command) else {
+                        break;
+                    };
+                    screen = next;
+                    if press == repeats - 1 {
+                        resulting_command = entry_edge;
                     }
                 }
+            }
 
-                rect = calculate(
+            // Only incremental resizes depend on intermediate layouts.
+            // A second pass also lets subpixel windows reach the layout
+            // engine's minimum size before centering or edge alignment.
+            let steps = if matches!(command, Command::Grow | Command::Shrink) {
+                repeats
+            } else if rect.size.width < 1.0 || rect.size.height < 1.0 {
+                repeats.min(2)
+            } else {
+                1
+            };
+            for _ in 0..steps {
+                let next = calculate(
                     LayoutRequest {
-                        command: layout_command,
+                        command: resulting_command,
                         window: rect,
                         screen: screen.work_area,
                     },
                     &self.config,
                 )
                 .rect;
-                resulting_command = layout_command;
-                previous_command = Some((layout_command, rect));
+                if next == rect {
+                    break;
+                }
+                rect = next;
             }
             fit_rect_to_work_area(rect, screen.work_area)
         };
@@ -469,34 +474,16 @@ fn rect_contains_with_tolerance(container: Rect, candidate: Rect) -> bool {
         && candidate.max_y() <= container.max_y() + TOLERANCE
 }
 
-fn navigates_between_screens(command: Command) -> bool {
-    matches!(
-        command,
-        Command::LeftHalf
-            | Command::RightHalf
-            | Command::MoveLeft
-            | Command::MoveRight
-            | Command::MoveUp
-            | Command::MoveDown
-    )
-}
-
-fn repeats_command(previous: Option<(Command, Rect)>, rect: Rect, command: Command) -> bool {
-    previous.is_some_and(|(previous_command, previous_rect)| {
-        previous_command == command && rects_match(previous_rect, rect)
-    })
-}
-
-fn destination_edge_command(command: Command) -> Command {
-    match command {
+fn destination_edge_command(command: Command) -> Option<Command> {
+    Some(match command {
         Command::LeftHalf => Command::RightHalf,
         Command::RightHalf => Command::LeftHalf,
         Command::MoveLeft => Command::MoveRight,
         Command::MoveRight => Command::MoveLeft,
         Command::MoveUp => Command::MoveDown,
         Command::MoveDown => Command::MoveUp,
-        _ => unreachable!("only display-navigation commands reach this function"),
-    }
+        _ => return None,
+    })
 }
 
 fn rects_match(left: Rect, right: Rect) -> bool {
@@ -516,23 +503,6 @@ fn adjacent_screen<'a>(
     screens
         .iter()
         .filter_map(|candidate| {
-            let is_in_direction = match command {
-                Command::LeftHalf | Command::MoveLeft => {
-                    candidate.frame.max_x() <= current.frame.min_x()
-                }
-                Command::RightHalf | Command::MoveRight => {
-                    candidate.frame.min_x() >= current.frame.max_x()
-                }
-                Command::MoveUp => candidate.frame.min_y() >= current.frame.max_y(),
-                Command::MoveDown => candidate.frame.max_y() <= current.frame.min_y(),
-                _ => return None,
-            };
-            let cross_axis_overlap = cross_axis_overlap(current, candidate, command);
-
-            if !is_in_direction || cross_axis_overlap == 0.0 {
-                return None;
-            }
-
             let gap = match command {
                 Command::LeftHalf | Command::MoveLeft => {
                     current.frame.min_x() - candidate.frame.max_x()
@@ -545,7 +515,11 @@ fn adjacent_screen<'a>(
                 _ => unreachable!("only display-navigation commands reach this function"),
             };
 
-            Some((candidate, gap, cross_axis_overlap))
+            if gap < 0.0 {
+                return None;
+            }
+            let overlap = cross_axis_overlap(current, candidate, command);
+            (overlap > 0.0).then_some((candidate, gap, overlap))
         })
         .min_by(
             |(left, left_gap, left_overlap), (right, right_gap, right_overlap)| {
