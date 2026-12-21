@@ -325,10 +325,16 @@ pub enum LaunchAtLoginUpdateError {
 impl std::fmt::Display for LaunchAtLoginUpdateError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Platform(error) => write!(formatter, "platform update failed: {error:?}"),
-            Self::StateMismatch { desired, actual } => write!(
+            Self::Platform(PlatformError::Native(message)) => formatter.write_str(message),
+            Self::Platform(
+                PlatformError::Unsupported(message)
+                | PlatformError::NotFound(message)
+                | PlatformError::PermissionDenied(message),
+            ) => formatter.write_str(message),
+            Self::StateMismatch { desired, .. } => write!(
                 formatter,
-                "platform reported {actual:?} after launch at login was set to {desired}"
+                "Could not confirm that launch at login is {}. Check your system settings.",
+                if *desired { "on" } else { "off" }
             ),
             Self::Persist {
                 message,
@@ -696,6 +702,39 @@ mod tests {
             Ok(LaunchAtLoginStatus::Unavailable)
         );
         assert!(unavailable.updates.borrow().is_empty());
+    }
+
+    #[test]
+    fn pending_approval_is_preserved_until_the_user_disables_login() {
+        let platform = LoginPlatform::new(LaunchAtLoginStatus::RequiresApproval);
+        assert_eq!(
+            startup_login_status(&platform, Some(true)),
+            LaunchAtLoginStatus::RequiresApproval
+        );
+        assert!(platform.updates.borrow().is_empty());
+
+        let mut saved = None;
+        let result = toggle_launch_at_login(&platform, &mut |enabled| {
+            saved = Some(enabled);
+            Ok(())
+        });
+        assert_eq!(result, Ok(LaunchAtLoginStatus::Disabled));
+        assert_eq!(saved, Some(false));
+        assert_eq!(*platform.updates.borrow(), [false]);
+    }
+
+    #[test]
+    fn login_errors_show_the_platform_message_without_debug_wrappers() {
+        let message = "Open Panes.app from Applications.";
+        for error in [
+            PlatformError::Unsupported(message),
+            PlatformError::Native(message.to_owned()),
+        ] {
+            assert_eq!(
+                LaunchAtLoginUpdateError::Platform(error).to_string(),
+                message
+            );
+        }
     }
 
     #[test]

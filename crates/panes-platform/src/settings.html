@@ -274,8 +274,9 @@ window.render = data => {
   document.body.classList.toggle("windows", !mac);
   $('#login').disabled = !data.available;
   $('#login').setAttribute('aria-checked',String(data.enabled));
-  $('#loginHint').textContent = !data.available ? (mac?'Requires the signed Panes.app bundle.':'Unavailable on this system.') :
-    data.approval ? 'Approve Panes in System Settings → Login Items.' : 'Start Panes automatically when you sign in.';
+  $('#loginHint').textContent = !data.available
+    ? (mac ? 'Open Panes.app from Applications to manage launch at login. You can also add it in System Settings → General → Login Items.' : 'Unavailable on this system.')
+    : data.approval ? 'Allow Panes in System Settings → General → Login Items.' : 'Start Panes automatically when you sign in.';
   $('#access').hidden = !mac;
   $('#permission').hidden = data.trusted;
   $('#accessHint').textContent = data.trusted ? 'Panes has permission to move and resize windows.' : 'Allow Panes to move and resize windows.';
