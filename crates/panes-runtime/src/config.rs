@@ -226,6 +226,66 @@ pub fn load_from_path(path: &Path) -> Result<(AppConfig, Vec<ConfigIssue>), Conf
 /// Persist the launch-at-login preference while preserving unrelated TOML
 /// sections and comments.
 pub fn save_launch_at_login(path: &Path, enabled: bool) -> Result<(), ConfigError> {
+    edit_config(path, |document| {
+        section(document, "general")?.insert("launch-at-login", toml_edit::value(enabled));
+        Ok(())
+    })
+}
+
+/// Save one shortcut without overwriting unrelated edits. An empty shortcut unbinds it.
+pub fn save_hotkey(path: &Path, command: Command, shortcut: &str) -> Result<(), ConfigError> {
+    edit_config(path, |document| {
+        let hotkeys = section(document, "hotkeys")?;
+        let defaults = default_hotkey_bindings();
+        let default = defaults
+            .iter()
+            .find(|binding| binding.command == command)
+            .map_or("", |binding| binding.accelerator.as_str());
+        if shortcut == default {
+            // Follow future changes to the platform default after a reset.
+            hotkeys.remove(command.id());
+        } else {
+            hotkeys.insert(command.id(), toml_edit::value(shortcut));
+        }
+        let (config, issues) = parse(&document.to_string())?;
+        for issue in issues {
+            match &issue {
+                ConfigIssue::DuplicateAccelerator { kept, dropped, .. }
+                    if [*kept, *dropped].contains(&command) =>
+                {
+                    return Err(issue.to_string());
+                }
+                ConfigIssue::InvalidAccelerator { id, .. } if id == command.id() => {
+                    return Err(issue.to_string());
+                }
+                _ => {}
+            }
+        }
+        if !config.menu_entries.iter().any(|entry| {
+            entry.command == command && entry.accelerator.as_deref().unwrap_or_default() == shortcut
+        }) {
+            return Err("This command is disabled or its shortcut is invalid.".into());
+        }
+        Ok(())
+    })
+}
+
+fn section<'a>(
+    document: &'a mut toml_edit::DocumentMut,
+    key: &str,
+) -> Result<&'a mut dyn toml_edit::TableLike, String> {
+    if document.get(key).is_none() {
+        document[key] = toml_edit::Item::Table(toml_edit::Table::new());
+    }
+    document[key]
+        .as_table_like_mut()
+        .ok_or_else(|| format!("{key} must be a table"))
+}
+
+fn edit_config(
+    path: &Path,
+    edit: impl FnOnce(&mut toml_edit::DocumentMut) -> Result<(), String>,
+) -> Result<(), ConfigError> {
     let source = match std::fs::read_to_string(path) {
         Ok(source) => source,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
@@ -249,17 +309,10 @@ pub fn save_launch_at_login(path: &Path, enabled: bool) -> Result<(), ConfigErro
                 path: path.to_path_buf(),
                 message: error.to_string(),
             })?;
-    if document.get("general").is_none() {
-        document["general"] = toml_edit::Item::Table(toml_edit::Table::new());
-    }
-    let general = document["general"]
-        .as_table_like_mut()
-        .ok_or_else(|| ConfigError::Parse {
-            path: path.to_path_buf(),
-            message: "general must be a table".to_owned(),
-        })?;
-    general.insert("launch-at-login", toml_edit::value(enabled));
-
+    edit(&mut document).map_err(|message| ConfigError::Parse {
+        path: path.to_owned(),
+        message,
+    })?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|error| ConfigError::Write {
             path: path.to_path_buf(),
@@ -578,6 +631,52 @@ mod tests {
             .find(|binding| binding.command == command)
             .expect("test command should have a default hotkey")
             .accelerator
+    }
+
+    #[test]
+    fn shortcut_edits_round_trip_and_reject_conflicts_without_overwriting_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let original = "# keep\n[layout]\ngap = 8.0\n";
+        std::fs::write(&path, original).unwrap();
+        save_hotkey(&path, Command::LeftHalf, "Control+Shift+F12").unwrap();
+        let saved = std::fs::read_to_string(&path).unwrap();
+        assert!(saved.starts_with(original));
+        assert!(save_hotkey(&path, Command::RightHalf, "Ctrl+Shift+F12").is_err());
+        assert!(save_hotkey(&path, Command::LeftHalf, "bad key").is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), saved);
+        save_hotkey(&path, Command::LeftHalf, "").unwrap();
+        let (config, issues) = load_from_path(&path).unwrap();
+        assert!(issues.is_empty());
+        assert!(
+            !config
+                .hotkey_bindings
+                .iter()
+                .any(|b| b.command == Command::LeftHalf)
+        );
+        save_hotkey(&path, Command::LeftHalf, "Control+Alt+ArrowLeft").unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("left-half")
+        );
+        assert_eq!(
+            load_from_path(&path).unwrap().0.hotkey_bindings,
+            default_hotkey_bindings()
+        );
+    }
+
+    #[test]
+    fn clearing_a_custom_binding_for_an_unbound_command_restores_its_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        save_hotkey(&path, Command::CenterHalf, "Control+Shift+KeyZ").unwrap();
+        save_hotkey(&path, Command::CenterHalf, "").unwrap();
+        assert!(
+            !std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("center-half")
+        );
     }
 
     #[test]
