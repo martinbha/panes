@@ -299,7 +299,9 @@ window.addEventListener('keydown', e => {
     notify(state.trusted===null?'Include Ctrl, Alt or Windows.':'Include Control, Option or Command.',true);
     return;
   }
-  const keys = [e.ctrlKey && 'Control',e.altKey && 'Alt',e.shiftKey && 'Shift',e.metaKey && 'Super',e.code];
+  // Match the letter spelling in the platform defaults so recording one removes its override.
+  const key = e.code.replace(/^Key([A-Z])$/, '$1');
+  const keys = [e.ctrlKey && 'Control',e.altKey && 'Alt',e.shiftKey && 'Shift',e.metaKey && 'Super',key];
   save(recording.row,keys.filter(Boolean).join('+'));
 });
 send('ready');
