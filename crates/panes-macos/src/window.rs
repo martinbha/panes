@@ -78,6 +78,13 @@ impl WindowCache {
     /// reads.
     fn id_for(&self, window: &AXUIElement) -> WindowId {
         let mut state = self.state.borrow_mut();
+        // Consecutive hotkeys usually target the same window. Check it
+        // before comparing against every retained accessibility element.
+        if let Some(id) = state.recent_windows.most_recent() {
+            if state.windows.get(&id) == Some(window) {
+                return id;
+            }
+        }
         if let Some((&id, _)) = state.windows.iter().find(|(_, cached)| *cached == window) {
             return id;
         }

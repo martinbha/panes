@@ -119,8 +119,13 @@ pub struct RecentWindows(VecDeque<WindowId>);
 
 impl RecentWindows {
     #[must_use]
+    pub fn most_recent(&self) -> Option<WindowId> {
+        self.0.back().copied()
+    }
+
+    #[must_use]
     pub fn touch(&mut self, id: WindowId) -> Option<WindowId> {
-        if self.0.back() == Some(&id) {
+        if self.most_recent() == Some(id) {
             return None;
         }
         self.remove(id);
